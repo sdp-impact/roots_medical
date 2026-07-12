@@ -35,6 +35,8 @@ import {
 } from '@/lib/courierQueries';
 import { computeImageHash } from '@/lib/proofMetadata';
 import { uploadProofFile } from '@/lib/proofStorage';
+import { withDetail } from '@/lib/errorDetail';
+import { decode as decodeBase64 } from 'base64-arraybuffer';
 import {
   courierNextAction,
   deliveryItemTypeLabel,
@@ -275,28 +277,36 @@ export default function CourierJobDetailScreen() {
     setSignatureError(null);
 
     try {
-      const response = await fetch(dataUri);
-      const blob = await response.blob();
+      // dataUri is `data:image/png;base64,<payload>`. Decoded directly to an
+      // ArrayBuffer rather than via fetch(dataUri).blob() — the same class
+      // of unreliable-on-Android behavior that broke photo uploads (see
+      // src/lib/localFile.ts) also applies here, since it's the same RN
+      // fetch/Blob machinery regardless of URI scheme.
+      const base64 = dataUri.split(',')[1] ?? '';
+      const arrayBuffer = decodeBase64(base64);
 
-      if (!isAllowedProofFileSize(blob.size)) {
+      if (!isAllowedProofFileSize(arrayBuffer.byteLength)) {
         setSavingSignature(false);
         setSignatureError(SIGNATURE_SAVE_ERROR);
         return;
       }
 
-      const imageHash = await computeImageHash(blob);
+      const imageHash = await computeImageHash(base64);
 
-      const uploadIntent = await createProofUpload(delivery.id, 'signature', 'image/png', blob.size);
+      const uploadIntent = await createProofUpload(delivery.id, 'signature', 'image/png', arrayBuffer.byteLength);
       if (uploadIntent.errorCode || !uploadIntent.storagePath) {
+        const reason = uploadIntent.errorCode ?? uploadIntent.error ?? 'no storagePath returned';
+        console.warn('Failed to authorize signature upload:', reason);
         setSavingSignature(false);
-        setSignatureError(SIGNATURE_SAVE_ERROR);
+        setSignatureError(withDetail(SIGNATURE_SAVE_ERROR, reason));
         return;
       }
 
-      const uploadResult = await uploadProofFile(uploadIntent.storagePath, blob, 'image/png');
+      const uploadResult = await uploadProofFile(uploadIntent.storagePath, arrayBuffer, 'image/png');
       if (uploadResult.error) {
+        console.warn('Failed to upload signature to storage:', uploadResult.error);
         setSavingSignature(false);
-        setSignatureError(SIGNATURE_SAVE_ERROR);
+        setSignatureError(withDetail(SIGNATURE_SAVE_ERROR, uploadResult.error));
         return;
       }
 
@@ -305,7 +315,7 @@ export default function CourierJobDetailScreen() {
         'signature',
         uploadIntent.storagePath,
         'image/png',
-        blob.size,
+        arrayBuffer.byteLength,
         { imageHash: imageHash ?? undefined },
         {
           strokeCount: metrics.strokeCount,
@@ -323,7 +333,9 @@ export default function CourierJobDetailScreen() {
       }
 
       if (finalizeResult.errorCode || !finalizeResult.proof) {
-        setSignatureError(SIGNATURE_SAVE_ERROR);
+        const reason = finalizeResult.errorCode ?? finalizeResult.error ?? 'no proof returned';
+        console.warn('Failed to finalize signature upload:', reason);
+        setSignatureError(withDetail(SIGNATURE_SAVE_ERROR, reason));
         return;
       }
 
@@ -332,9 +344,10 @@ export default function CourierJobDetailScreen() {
         prev ? { ...prev, hasSignature: true, canMarkDelivered: prev.photoCount >= 1 } : prev
       );
       setSignatureModalVisible(false);
-    } catch {
+    } catch (err) {
+      console.warn('Unexpected error saving signature:', err);
       setSavingSignature(false);
-      setSignatureError(SIGNATURE_SAVE_ERROR);
+      setSignatureError(withDetail(SIGNATURE_SAVE_ERROR, err));
     }
   };
 

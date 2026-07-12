@@ -13,8 +13,8 @@
 --   1. proof_files: width/height/orientation/image_hash columns, an
 --      `archived`/`archived_at` pair for a future retention workflow (never
 --      set by application code yet — see docs/SECURITY_GUIDE.md), and a
---      trigger enforcing at most 10 photo rows per delivery (a rule a plain
---      CHECK constraint can't express, since it's cross-row).
+--      trigger enforcing at most 10 photo  per delivery (a rule a plain
+--      CHECK constraint can't express, since rowsit's cross-row).
 --   2. courier_finalize_proof_upload: accepts optional photo metadata
 --      (width/height/image_hash, validated/bounded, never blindly trusted)
 --      and, for signatures, required quality-validation inputs
@@ -112,6 +112,16 @@ create trigger proof_files_photo_limit
 -- client input, not independently re-derived — true server-side derivation
 -- would require a Storage-triggered Edge Function with an image library,
 -- which is out of scope for this phase (see docs/ROADMAP.md).
+--
+-- Postgres identifies a function by name AND parameter list — since this
+-- adds new parameters, `create or replace function` below does NOT replace
+-- the old 5-parameter (0004) version, it creates a second overload
+-- alongside it. That old version has none of this phase's validation (no
+-- metadata bounds-checking, no photo limit, no signature-quality check), so
+-- it must be dropped explicitly, not left reachable.
+drop function if exists courier_finalize_proof_upload(
+  uuid, proof_file_type, text, text, bigint
+);
 
 create or replace function courier_finalize_proof_upload(
   p_delivery_id uuid,

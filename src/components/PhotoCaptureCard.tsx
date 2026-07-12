@@ -15,6 +15,8 @@ import {
 } from '@/lib/courierQueries';
 import { getSignedProofUrl, uploadProofFile } from '@/lib/proofStorage';
 import { computeImageHash } from '@/lib/proofMetadata';
+import { readLocalFile } from '@/lib/localFile';
+import { withDetail } from '@/lib/errorDetail';
 import { UploadQueueTask, useUploadQueue } from '@/lib/proofUploadQueue';
 import { AppButton } from './AppButton';
 import { AppCard } from './AppCard';
@@ -211,6 +213,11 @@ export function PhotoCaptureCard({ deliveryId, photos, onPhotoAdded, onPhotoRemo
   const totalCount = photos.length + activeTaskCount;
   const atLimit = totalCount >= MAX_DELIVERY_PHOTOS;
 
+  // Surfaces the most recent queue-task failure/retry reason on-screen —
+  // not just in the console, which may not be reachable when testing on a
+  // physical device via Expo Go without an attached terminal.
+  const latestQueueError = [...queue.tasks].reverse().find((task) => task.error)?.error ?? null;
+
   const handleCapture = async (source: 'camera' | 'library') => {
     if (disabled || capturing || atLimit) return;
     setError(null);
@@ -262,25 +269,43 @@ export function PhotoCaptureCard({ deliveryId, photos, onPhotoAdded, onPhotoRemo
     const photoToUpload = pending;
     setPending(null);
 
-    const response = await fetch(photoToUpload.uri);
-    const blob = await response.blob();
+    let fileContents: Awaited<ReturnType<typeof readLocalFile>>;
+    try {
+      fileContents = await readLocalFile(photoToUpload.uri);
+    } catch (err) {
+      console.warn('Failed to read captured photo before upload:', err);
+      setError(withDetail(GENERIC_UPLOAD_ERROR, err));
+      return;
+    }
 
-    if (!isAllowedProofFileSize(blob.size)) {
+    if (!isAllowedProofFileSize(fileContents.byteLength)) {
       setError('That photo is too large. Please try again — it will be automatically resized.');
       return;
     }
 
-    const imageHash = await computeImageHash(blob);
+    const imageHash = await computeImageHash(fileContents.base64);
 
     queue.enqueue(imageHash ?? photoToUpload.uri, async () => {
-      const uploadIntent = await createProofUpload(deliveryId, 'photo', photoToUpload.mimeType, blob.size);
+      const uploadIntent = await createProofUpload(
+        deliveryId,
+        'photo',
+        photoToUpload.mimeType,
+        fileContents.byteLength
+      );
       if (uploadIntent.errorCode || !uploadIntent.storagePath) {
-        return { error: GENERIC_UPLOAD_ERROR };
+        const reason = uploadIntent.errorCode ?? uploadIntent.error ?? 'no storagePath returned';
+        console.warn('Failed to authorize photo upload:', reason);
+        return { error: withDetail(GENERIC_UPLOAD_ERROR, reason) };
       }
 
-      const uploadResult = await uploadProofFile(uploadIntent.storagePath, blob, photoToUpload.mimeType);
+      const uploadResult = await uploadProofFile(
+        uploadIntent.storagePath,
+        fileContents.arrayBuffer,
+        photoToUpload.mimeType
+      );
       if (uploadResult.error) {
-        return { error: GENERIC_UPLOAD_ERROR };
+        console.warn('Failed to upload photo to storage:', uploadResult.error);
+        return { error: withDetail(GENERIC_UPLOAD_ERROR, uploadResult.error) };
       }
 
       const finalizeResult = await finalizeProofUpload(
@@ -288,7 +313,7 @@ export function PhotoCaptureCard({ deliveryId, photos, onPhotoAdded, onPhotoRemo
         'photo',
         uploadIntent.storagePath,
         photoToUpload.mimeType,
-        blob.size,
+        fileContents.byteLength,
         { width: photoToUpload.width, height: photoToUpload.height, imageHash: imageHash ?? undefined }
       );
 
@@ -296,7 +321,9 @@ export function PhotoCaptureCard({ deliveryId, photos, onPhotoAdded, onPhotoRemo
         return { error: `You can attach up to ${MAX_DELIVERY_PHOTOS} photos per delivery.` };
       }
       if (finalizeResult.errorCode || !finalizeResult.proof) {
-        return { error: GENERIC_UPLOAD_ERROR };
+        const reason = finalizeResult.errorCode ?? finalizeResult.error ?? 'no proof returned';
+        console.warn('Failed to finalize photo upload:', reason);
+        return { error: withDetail(GENERIC_UPLOAD_ERROR, reason) };
       }
 
       return { result: finalizeResult.proof };
@@ -328,9 +355,9 @@ export function PhotoCaptureCard({ deliveryId, photos, onPhotoAdded, onPhotoRemo
         information. You can attach up to {MAX_DELIVERY_PHOTOS}.
       </AppText>
 
-      {error ? (
+      {error || latestQueueError ? (
         <AppText style={styles.errorText} accessibilityLiveRegion="polite">
-          {error}
+          {error ?? latestQueueError}
         </AppText>
       ) : null}
 

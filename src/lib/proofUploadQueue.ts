@@ -52,44 +52,61 @@ export function useUploadQueue<TResult>() {
     if (processingRef.current) return;
     processingRef.current = true;
 
-    for (;;) {
-      const next = Array.from(tasksRef.current.values()).find(
-        (task) => task.status === 'queued' || task.status === 'retrying'
-      );
-      if (!next) break;
+    // `run()` is caller-supplied (PhotoCaptureCard's create/upload/finalize
+    // chain) and is expected to report failure via a returned `{ error }`,
+    // never a thrown/rejected promise. But if it ever does throw — a bug in
+    // the caller, an unexpected native-module rejection, anything — this
+    // try/finally is what stops that from permanently wedging the queue:
+    // without it, an uncaught throw here would skip the
+    // `processingRef.current = false` reset below and silently block every
+    // subsequent enqueue for the rest of the component's lifetime, since
+    // `enqueue`'s call to processQueue() would keep no-op'ing on the "already
+    // processing" guard above.
+    try {
+      for (;;) {
+        const next = Array.from(tasksRef.current.values()).find(
+          (task) => task.status === 'queued' || task.status === 'retrying'
+        );
+        if (!next) break;
 
-      next.status = 'uploading';
-      publish();
+        next.status = 'uploading';
+        publish();
 
-      const outcome = await next.run();
-
-      // The task may have been cancelled/removed while its upload was in
-      // flight — re-check it still exists before mutating.
-      if (!tasksRef.current.has(next.taskId)) continue;
-
-      if (outcome.error) {
-        next.attempts += 1;
-        next.error = outcome.error;
-
-        if (next.attempts <= MAX_AUTO_RETRIES) {
-          next.status = 'retrying';
-          publish();
-          const delay = RETRY_DELAYS_MS[Math.min(next.attempts - 1, RETRY_DELAYS_MS.length - 1)];
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        } else {
-          next.status = 'failed';
-          publish();
+        let outcome: { result?: TResult; error?: string };
+        try {
+          outcome = await next.run();
+        } catch (err) {
+          outcome = { error: err instanceof Error ? err.message : 'Upload failed unexpectedly.' };
         }
-        continue;
+
+        // The task may have been cancelled/removed while its upload was in
+        // flight — re-check it still exists before mutating.
+        if (!tasksRef.current.has(next.taskId)) continue;
+
+        if (outcome.error) {
+          next.attempts += 1;
+          next.error = outcome.error;
+
+          if (next.attempts <= MAX_AUTO_RETRIES) {
+            next.status = 'retrying';
+            publish();
+            const delay = RETRY_DELAYS_MS[Math.min(next.attempts - 1, RETRY_DELAYS_MS.length - 1)];
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          } else {
+            next.status = 'failed';
+            publish();
+          }
+          continue;
+        }
+
+        next.status = 'completed';
+        next.result = outcome.result ?? null;
+        next.error = null;
+        publish();
       }
-
-      next.status = 'completed';
-      next.result = outcome.result ?? null;
-      next.error = null;
-      publish();
+    } finally {
+      processingRef.current = false;
     }
-
-    processingRef.current = false;
   }, [publish]);
 
   // Deduplicates by `dedupeKey` (the caller's choice — PhotoCaptureCard uses

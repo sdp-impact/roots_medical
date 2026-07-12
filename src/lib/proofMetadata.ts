@@ -9,9 +9,13 @@ import { SignatureQualityMetrics } from './courierQueries';
 // no duplicate detection is implemented this phase — see docs/ROADMAP.md.
 // Returns null on any failure rather than throwing — a missing hash is
 // treated as "not supplied" by the server, never a hard error for the user.
-export async function computeImageHash(blob: Blob): Promise<string | null> {
+//
+// Takes the base64 payload directly (no leading `data:...;base64,` prefix)
+// rather than a Blob — callers already have it on hand (from
+// expo-file-system's readAsStringAsync, or split out of a data: URI), and
+// this avoids a second, less-reliable Blob->base64 round trip.
+export async function computeImageHash(base64: string): Promise<string | null> {
   try {
-    const base64 = await blobToBase64(blob);
     const hash = await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, base64, {
       encoding: Crypto.CryptoEncoding.HEX,
     });
@@ -19,19 +23,6 @@ export async function computeImageHash(blob: Blob): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read file for hashing'));
-    reader.onload = () => {
-      const result = reader.result as string;
-      const base64 = result.split(',')[1] ?? '';
-      resolve(base64);
-    };
-    reader.readAsDataURL(blob);
-  });
 }
 
 // Mirrors the server-side thresholds in courier_finalize_proof_upload() —

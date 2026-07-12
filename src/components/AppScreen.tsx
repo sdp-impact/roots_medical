@@ -17,7 +17,7 @@ export function AppScreen({ children, scroll = true, padded = true, style }: App
   );
 
   return (
-    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right', 'bottom']}>
       <StatusBar style="light" />
       {scroll ? (
         <ScrollView

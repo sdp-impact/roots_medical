@@ -20,12 +20,18 @@ const signedUrlCache = new Map<string, { url: string; expiresAtMs: number }>();
 // — governed by the "delivery_proofs_courier_insert" RLS policy on
 // storage.objects (see supabase/schema.sql), not by anything client-side.
 // The path must already be one courier_create_proof_upload() authorized.
+//
+// Accepts an ArrayBuffer as well as a Blob — photo uploads use ArrayBuffer
+// (via src/lib/localFile.ts, reading the local file directly rather than
+// through fetch().blob(), which is unreliable for local file:// URIs on
+// Android); signature uploads still use a Blob (from a data: URI, which
+// fetch().blob() handles fine).
 export async function uploadProofFile(
   storagePath: string,
-  blob: Blob,
+  data: Blob | ArrayBuffer,
   contentType: string
 ): Promise<{ error: string | null }> {
-  const { error } = await supabase.storage.from(PROOF_BUCKET).upload(storagePath, blob, {
+  const { error } = await supabase.storage.from(PROOF_BUCKET).upload(storagePath, data, {
     contentType,
     upsert: false,
   });
