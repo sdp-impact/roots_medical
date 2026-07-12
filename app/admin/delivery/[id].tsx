@@ -3,7 +3,17 @@ import { ActivityIndicator, Modal, Pressable, RefreshControl, ScrollView, StyleS
 import { useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 
-import { AppButton, AppCard, AppScreen, AppText, Banner, EventTimeline, Pill, ScreenHeader } from '@/components';
+import {
+  AppButton,
+  AppCard,
+  AppScreen,
+  AppText,
+  Banner,
+  EventTimeline,
+  Pill,
+  ProofReviewSection,
+  ScreenHeader,
+} from '@/components';
 import { useConnectionWarning } from '@/hooks/useConnectionWarning';
 import {
   AdminAssignErrorCode,
@@ -260,6 +270,15 @@ export default function AdminDeliveryDetailScreen() {
             <AppText variant="body">{delivery.special_instructions}</AppText>
           </AppCard>
         ) : null}
+
+        <ProofReviewSection
+          deliveryId={delivery.id}
+          courierConfirmed={delivery.courier_confirmed}
+          recipientName={delivery.recipient_name}
+          deliveryNotes={delivery.delivery_notes}
+          proofVerifiedAt={delivery.proof_verified_at}
+          proofVerifiedByName={courierName}
+        />
 
         <View style={styles.section}>
           <AppText variant="title" style={styles.sectionTitle}>

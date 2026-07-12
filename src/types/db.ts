@@ -99,6 +99,13 @@ export interface Delivery {
   picked_up_at: string | null;
   delivered_at: string | null;
 
+  // Proof-of-delivery verification (Phase 6).
+  courier_confirmed: boolean;
+  recipient_name: string | null;
+  delivery_notes: string | null;
+  proof_verified_at: string | null;
+  proof_verified_by: string | null;
+
   created_at: string;
   updated_at: string;
 }
@@ -115,12 +122,28 @@ export interface DeliveryEvent {
   created_at: string;
 }
 
+export type ProofFileOrientation = 'portrait' | 'landscape' | 'square';
+
 export interface ProofFile {
   id: string;
   delivery_id: string;
   uploaded_by: string;
   file_type: ProofFileType;
   storage_path: string;
+  mime_type: string | null;
+  file_size_bytes: number | null;
+  // Photo/signature metadata (Phase 6.1). width/height/image_hash are
+  // client-supplied and bounds-validated, not independently re-derived
+  // server-side. orientation is derived server-side from width/height.
+  width: number | null;
+  height: number | null;
+  orientation: ProofFileOrientation | null;
+  image_hash: string | null;
+  // Retention (Phase 6.1) — never set by application code yet. See
+  // docs/SECURITY_GUIDE.md.
+  archived: boolean;
+  archived_at: string | null;
+  captured_at: string;
   created_at: string;
 }
 

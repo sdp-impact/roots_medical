@@ -15,6 +15,11 @@ interface AppButtonProps {
   loading?: boolean;
   fullWidth?: boolean;
   style?: ViewStyle;
+  // Screen-reader-only by default; visible label comes from `label`. Set
+  // accessibilityLabel to override what's announced when the visible text
+  // alone would be ambiguous out of context.
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
 }
 
 export function AppButton({
@@ -26,6 +31,8 @@ export function AppButton({
   loading = false,
   fullWidth = false,
   style,
+  accessibilityLabel,
+  accessibilityHint,
 }: AppButtonProps) {
   const isDisabled = disabled || loading;
 
@@ -33,6 +40,10 @@ export function AppButton({
     <Pressable
       onPress={onPress}
       disabled={isDisabled}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={{ disabled: isDisabled, busy: loading }}
       style={({ pressed }) => [
         styles.base,
         sizeStyles[size],

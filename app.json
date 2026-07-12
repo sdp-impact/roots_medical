@@ -27,7 +27,14 @@
     "plugins": [
       "expo-router",
       "expo-font",
-      "expo-status-bar"
+      "expo-status-bar",
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Roots Medical Courier uses the camera to capture delivery photos as proof of delivery.",
+          "photosPermission": "Roots Medical Courier uses your photo library to attach a delivery photo as proof of delivery."
+        }
+      ]
     ]
   }
 }

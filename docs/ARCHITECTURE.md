@@ -1,6 +1,6 @@
 # System Architecture — Roots Medical Courier
 
-**Version:** 1.0 (first written during Phase 5)
+**Version:** 1.2 (Phase 6.1 adds the upload queue, signed-URL caching, and image-processing standard, below)
 
 ## Stack
 
@@ -26,7 +26,10 @@ src/
     supabase.ts             Supabase client
     realtime.ts              Shared Realtime subscription helpers
     adminQueries.ts          Admin-facing Supabase queries/RPC wrappers
-    courierQueries.ts        Courier-facing Supabase queries/RPC wrappers
+    courierQueries.ts        Courier-facing Supabase queries/RPC wrappers (incl. proof-of-delivery, Phase 6/6.1)
+    proofStorage.ts           Supabase Storage upload/signed-URL helpers, with in-memory URL caching (Phase 6/6.1)
+    proofMetadata.ts          Client-side image hashing + signature quality metrics (Phase 6.1)
+    proofUploadQueue.ts       Component-scoped upload queue: retry/backoff/cancel/dedupe (Phase 6.1)
     deliveryQueries.ts        Facility dashboard queries
     deliveryDisplay.ts       Status/urgency label+tone lookup tables, shared "active" status rule
   theme/                    Design tokens (colors, spacing, typography)
@@ -73,4 +76,56 @@ Mitigation: `subscribeToCourierDeliveries` and `subscribeToDeliveryEvents` accep
 
 ## Design system
 
-Dark, premium clinical-logistics visual language: deep navy/charcoal backgrounds, cream text, slate-blue panels, maroon/burgundy accent. Shared primitives (`AppScreen`, `AppText`, `AppButton`, `AppCard`, `Pill`, `ConfirmModal`, `Banner`, `ScreenHeader`, `DeliverySummaryRow`, `EventTimeline`) live in `src/components/`, styled via tokens in `src/theme/`. Phase 5 reused these throughout rather than introducing new visual patterns.
+Dark, premium clinical-logistics visual language: deep navy/charcoal backgrounds, cream text, slate-blue panels, maroon/burgundy accent. Shared primitives (`AppScreen`, `AppText`, `AppButton`, `AppCard`, `Pill`, `ConfirmModal`, `Banner`, `ScreenHeader`, `DeliverySummaryRow`, `EventTimeline`) live in `src/components/`, styled via tokens in `src/theme/`. Phase 5 reused these throughout rather than introducing new visual patterns. Phase 6 added `PhotoCaptureCard`, `SignatureCaptureModal`, `ProofChecklist`, `ProofReviewSection` on top of the same primitives.
+
+## Storage architecture (Phase 6)
+
+Proof-of-delivery files (photos, signatures) live in a **private** Supabase Storage bucket, `delivery-proofs`. Nothing about it is public:
+
+- Path convention: `{deliveryId}/{proofType}/{uuid}.{ext}` — never a recipient name, phone number, or address.
+- RLS on `storage.objects` mirrors `deliveries` visibility exactly: a courier can `INSERT` only under their own assigned delivery's folder; `SELECT` (which signed-URL generation depends on) is scoped to admin (all), facility (own facility), or courier (own assigned delivery) — the same three-way rule as `deliveries_select`.
+- Every read is a **signed URL**, generated on demand, expiring in 5 minutes (`getSignedProofUrl` in `src/lib/proofStorage.ts`). No permanent public URL is ever stored in the database — `proof_files.storage_path` is a private object key, meaningless without a valid signed URL or an authenticated, authorized session.
+
+### Upload flow (why two RPCs, not one)
+
+1. **`courier_create_proof_upload`** — validates the courier owns the delivery, the delivery is in the one status where proof capture is meaningful (`en_route_to_dropoff`), and the proposed MIME type/file size are acceptable. Returns an authorized path; does not touch storage or the database.
+2. Client uploads directly to Storage via the Supabase JS SDK, under the caller's own authenticated session — governed by the `storage.objects` RLS policy above, not by anything the RPC said.
+3. **`courier_finalize_proof_upload`** — re-validates everything `create` did, **and** confirms the object actually exists in `storage.objects` at that exact path (a path that was never uploaded to is rejected as `UPLOAD_NOT_FOUND`, not trusted), then writes the `proof_files` row and a `delivery_events` row atomically.
+
+Splitting into two calls (rather than one "upload and record" RPC) is necessary because the actual file transfer has to happen directly between the client and Supabase Storage — a Postgres function cannot receive a multipart upload. The two RPCs are the authorization bookends around that unavoidable direct transfer, and `finalize`'s existence check is what prevents a client from "finalizing" a path it only claims to have uploaded to.
+
+### Signature capture implementation
+
+`SignatureCaptureModal` draws with `react-native-svg` (`Path` + `PanResponder`), not a third-party signature package — the common WebView-based signature libraries don't reliably support Expo's web target, and this app is web-exportable (verified throughout every phase via `expo export --platform web`). Export uses `react-native-svg`'s `Svg.toDataURL()`, implemented on both native and web builds of the library. This was not device-tested on physical hardware — see the Phase 6 delivery report's live-tested-vs-code-traced breakdown.
+
+### Documented limitation: orphaned storage objects
+
+If a courier retakes a photo before tapping "Use Photo" (i.e. captures, then captures again without finalizing the first), the first upload's authorized path is simply abandoned — no `proof_files` row ever references it, so nothing in the app tries to display it, but the object itself remains in Storage. There is no cleanup job. This is a deliberate scope boundary (see `ROADMAP.md`), not an oversight; it does not create a security or correctness issue, only unused storage. The same is true of a photo removed via `courier_remove_proof_photo` (Phase 6.1) — the row is deleted, the object is not.
+
+## Image processing standard (Phase 6.1)
+
+Every captured/selected delivery photo is normalized client-side in `PhotoCaptureCard` before upload, via `expo-image-manipulator`:
+
+- Resized so the long edge is ≈2048px, preserving aspect ratio — never upscaled if the source is already smaller.
+- Re-encoded as JPEG at ~85% quality.
+- `manipulateAsync` always decodes/re-encodes (even with an empty actions list), which as a side effect normalizes EXIF orientation and strips most EXIF metadata, including GPS if present — the same documented behavior noted in `SECURITY_GUIDE.md` since Phase 6.
+
+The resulting width/height (from the manipulator's own output, not the original asset) and a client-computed SHA-256 hash (`src/lib/proofMetadata.ts`, over the base64-encoded output — see that file's comment on why this isn't a hash of the raw binary) are sent to `courier_finalize_proof_upload` as optional metadata. `orientation` is not sent by the client at all; it's computed server-side from width/height, since that's the one field Postgres can derive on its own without an image-decoding capability.
+
+## Upload queue (Phase 6.1)
+
+`src/lib/proofUploadQueue.ts` (`useUploadQueue` hook) is a small, **component-scoped** queue — not a global singleton, not persisted to disk — instantiated fresh by `PhotoCaptureCard` each time a delivery detail screen mounts. Design choices, and why:
+
+- **Single concurrency.** Only one photo uploads at a time; additional captures wait their turn. Deliberate for a courier likely on a weak cellular connection — parallel uploads would make every one of them more likely to time out, not fewer.
+- **Automatic retry with backoff.** A failed upload retries automatically up to 3 times, with increasing delay (1.5s / 4s / 9s) between attempts, before surfacing as `failed` with a manual retry control.
+- **Cancel is scoped to not-yet-uploading tasks.** A task still `queued` or `retrying` can be cancelled outright; a task `uploading` cannot — this queue does not implement request abortion mid-flight, since there's no way to un-consume server-side effects of an in-flight `createProofUpload`/`uploadProofFile` call cleanly, and the window is short.
+- **Dedup by content hash.** `enqueue` is keyed by the photo's `image_hash` (falling back to its local URI if hashing failed); a second enqueue with the same key while a non-failed task already exists for it is a no-op — guards against an accidental double-tap producing two uploads of the same photo.
+- **No offline queue.** Nothing here is persisted across an app restart or a genuine offline period — see `ROADMAP.md`'s "offline mode" entry, still not implemented.
+
+## Signed URL caching (Phase 6.1)
+
+`getSignedProofUrl` (`src/lib/proofStorage.ts`) caches URLs in an in-memory `Map`, keyed by storage path, for the lifetime of the JS session. A cache hit costs nothing; a miss — or an entry within 15 seconds of its 5-minute expiry — makes exactly one Storage request and refreshes the cache. No eviction policy exists because a delivery has at most 11 proof files (10 photos + 1 signature), so the cache can never grow unbounded within realistic usage. This avoids re-requesting a signed URL on every re-render of a review screen or every frame of scrolling a photo carousel.
+
+## Retention (Phase 6.1)
+
+Proof files are never hard-deleted by the application once a delivery has been verified (`courier_verify_proof_and_mark_delivered` succeeded) — see `BUSINESS_RULES.md`. `proof_files.archived`/`archived_at` exist in the schema for a future archival workflow but are not set by any code path today. See `SECURITY_GUIDE.md` for the recommended future retention policy.

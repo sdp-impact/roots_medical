@@ -143,6 +143,14 @@ create table deliveries (
   picked_up_at timestamptz,
   delivered_at timestamptz,
 
+  -- Proof-of-delivery verification (Phase 6). 1:1 with the delivery, so
+  -- these live here rather than in a separate sidecar table.
+  courier_confirmed boolean not null default false,
+  recipient_name text,
+  delivery_notes text,
+  proof_verified_at timestamptz,
+  proof_verified_by uuid references profiles (id) on delete set null,
+
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -176,11 +184,67 @@ create table proof_files (
   delivery_id uuid not null references deliveries (id) on delete cascade,
   uploaded_by uuid not null references profiles (id) on delete restrict,
   file_type proof_file_type not null,
-  storage_path text not null,
+  storage_path text not null unique,
+  -- Nullable at the column level so pre-Phase-6 rows (none expected on a
+  -- fresh install, but kept consistent with the incremental migration)
+  -- don't violate NOT NULL; every Phase 6 write always supplies both.
+  mime_type text check (mime_type is null or mime_type in ('image/jpeg', 'image/png')),
+  file_size_bytes bigint check (file_size_bytes is null or (file_size_bytes > 0 and file_size_bytes <= 10485760)),
+  -- Photo/signature metadata (Phase 6.1). Client-supplied and
+  -- bounds-validated, not independently re-derived server-side — see the
+  -- comment on courier_finalize_proof_upload() for why. orientation is the
+  -- one field genuinely derived server-side, computed from width/height.
+  width integer check (width is null or (width > 0 and width <= 10000)),
+  height integer check (height is null or (height > 0 and height <= 10000)),
+  orientation text check (orientation is null or orientation in ('portrait', 'landscape', 'square')),
+  image_hash text check (image_hash is null or image_hash ~ '^[a-f0-9]{64}$'),
+  -- Retention (Phase 6.1): never set by application code yet — reserved for
+  -- a future archival workflow. Proof files are never hard-deleted once a
+  -- delivery is verified; see docs/SECURITY_GUIDE.md.
+  archived boolean not null default false,
+  archived_at timestamptz,
+  captured_at timestamptz not null default now(),
   created_at timestamptz not null default now()
 );
 
 create index proof_files_delivery_id_idx on proof_files (delivery_id);
+create index proof_files_file_type_idx on proof_files (file_type);
+create index proof_files_created_at_idx on proof_files (created_at);
+
+-- At most one signature per delivery — explicit versioning is not
+-- implemented this phase; courier_finalize_proof_upload() deletes any prior
+-- signature row before inserting a new one, and this index is the DB-level
+-- backstop for that rule.
+create unique index proof_files_one_signature_per_delivery
+  on proof_files (delivery_id)
+  where file_type = 'signature';
+
+-- At most 10 photos per delivery (Phase 6.1). A plain CHECK constraint
+-- can't express a cross-row rule, so this is a trigger — the RPC-level
+-- count check in courier_finalize_proof_upload() is the primary UX path
+-- (returns a structured PHOTO_LIMIT_REACHED error); this is the DB-level
+-- backstop, the same "belt and suspenders" pattern as the mime/size CHECK
+-- constraints above alongside their own RPC-level validation.
+create or replace function enforce_proof_photo_limit()
+returns trigger
+language plpgsql
+as $$
+declare
+  v_count integer;
+begin
+  if new.file_type = 'photo' then
+    select count(*) into v_count from proof_files where delivery_id = new.delivery_id and file_type = 'photo';
+    if v_count >= 10 then
+      raise exception 'PHOTO_LIMIT_REACHED' using errcode = 'P0001';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+create trigger proof_files_photo_limit
+  before insert on proof_files
+  for each row execute function enforce_proof_photo_limit();
 
 create table exceptions (
   id uuid primary key default gen_random_uuid(),
@@ -581,15 +645,20 @@ grant execute on function courier_get_assigned_deliveries(uuid) to authenticated
 -- Courier jobs: status transitions
 -- ---------------------------------------------------------------------------
 --
--- The only valid forward path on this schema's delivery_status enum, since
--- there is no distinct "accepted" state separate from "assigned":
---   assigned -> en_route_to_pickup -> picked_up -> en_route_to_dropoff -> delivered
--- Any other requested transition (skipped, reversed, sideways, or starting
--- from/landing on 'requested', 'exception', 'delivered', or 'cancelled') is
--- rejected. This function is SECURITY DEFINER because the "deliveries_update"
--- RLS policy intentionally no longer has a courier branch — this is the only
--- path by which a courier can change a delivery's status, and it validates
--- the transition itself rather than trusting the caller.
+-- The valid forward path on this schema's delivery_status enum, since there
+-- is no distinct "accepted" state separate from "assigned":
+--   assigned -> en_route_to_pickup -> picked_up -> en_route_to_dropoff
+-- Note this function stops at en_route_to_dropoff. The final leg to
+-- 'delivered' is deliberately NOT handled here — it happens exclusively
+-- through courier_verify_proof_and_mark_delivered() (Phase 6, below), which
+-- enforces the proof-of-delivery requirement. Any other requested
+-- transition (skipped, reversed, sideways, or starting from/landing on
+-- 'requested', 'exception', 'delivered', or 'cancelled') is rejected. This
+-- function is SECURITY DEFINER because the "deliveries_update" RLS policy
+-- intentionally has no courier branch — this and
+-- courier_verify_proof_and_mark_delivered are the only paths by which a
+-- courier can change a delivery's status, and each validates its own
+-- transition rather than trusting the caller.
 --
 -- Expected rejections are returned as structured data with a stable
 -- `errorCode`, not raised, so the client never has to parse error text:
@@ -637,7 +706,6 @@ begin
     (v_current_status = 'assigned' and p_next_status = 'en_route_to_pickup')
     or (v_current_status = 'en_route_to_pickup' and p_next_status = 'picked_up')
     or (v_current_status = 'picked_up' and p_next_status = 'en_route_to_dropoff')
-    or (v_current_status = 'en_route_to_dropoff' and p_next_status = 'delivered')
   ) then
     return jsonb_build_object('success', false, 'errorCode', 'INVALID_TRANSITION', 'delivery', null);
   end if;
@@ -645,8 +713,7 @@ begin
   update deliveries
   set
     status = p_next_status,
-    picked_up_at = case when p_next_status = 'picked_up' then now() else picked_up_at end,
-    delivered_at = case when p_next_status = 'delivered' then now() else delivered_at end
+    picked_up_at = case when p_next_status = 'picked_up' then now() else picked_up_at end
   where id = p_delivery_id;
 
   insert into delivery_events (delivery_id, actor_profile_id, event_type, status)
@@ -697,6 +764,555 @@ $$;
 
 revoke execute on function courier_update_delivery_status(uuid, delivery_status) from public;
 grant execute on function courier_update_delivery_status(uuid, delivery_status) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Proof of delivery (Phase 6)
+-- ---------------------------------------------------------------------------
+--
+-- Storage: private bucket, path convention {deliveryId}/{proofType}/{uuid}.
+-- {ext} — never a recipient name, phone number, or address. RLS on
+-- storage.objects mirrors deliveries visibility exactly (courier: own
+-- assigned deliveries; facility: own facility; admin: all).
+
+insert into storage.buckets (id, name, public)
+values ('delivery-proofs', 'delivery-proofs', false)
+on conflict (id) do nothing;
+
+-- storage.objects is a Supabase-managed table, owned by supabase_storage_admin
+-- on hosted Supabase — RLS is already enabled on it by Supabase itself, and a
+-- migration running as a non-owner role cannot ALTER TABLE it (fails with
+-- "must be owner of table objects", 42501). Only CREATE POLICY is needed
+-- (and permitted) here; do not attempt to enable/disable/force RLS or change
+-- ownership on storage.objects or storage.buckets.
+
+drop policy if exists "delivery_proofs_courier_insert" on storage.objects;
+create policy "delivery_proofs_courier_insert" on storage.objects
+  for insert
+  with check (
+    bucket_id = 'delivery-proofs'
+    and exists (
+      select 1 from deliveries d
+      join couriers c on c.id = d.assigned_courier_id
+      where c.profile_id = auth.uid()
+        and d.id::text = (storage.foldername(name))[1]
+    )
+  );
+
+drop policy if exists "delivery_proofs_select" on storage.objects;
+create policy "delivery_proofs_select" on storage.objects
+  for select
+  using (
+    bucket_id = 'delivery-proofs'
+    and exists (
+      select 1 from deliveries d
+      where d.id::text = (storage.foldername(name))[1]
+        and (
+          auth_role() = 'admin'
+          or d.facility_id = auth_facility_id()
+          or d.assigned_courier_id = auth_courier_id()
+        )
+    )
+  );
+
+-- No update/delete policy: proof objects are write-once from the app's
+-- perspective. A "retake" before finalizing just authorizes a new path and
+-- leaves the old, never-finalized object unreferenced (a documented
+-- limitation — see docs/ROADMAP.md).
+
+-- courier_create_proof_upload: authorizes a storage path before the client
+-- uploads to it. SECURITY INVOKER — the caller only needs to SELECT their
+-- own assigned delivery, which deliveries_select already permits.
+create or replace function courier_create_proof_upload(
+  p_delivery_id uuid,
+  p_proof_type proof_file_type,
+  p_mime_type text,
+  p_file_size_bytes bigint
+)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_current_status delivery_status;
+  v_extension text;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER', 'storagePath', null);
+  end if;
+
+  select status into v_current_status
+  from deliveries
+  where id = p_delivery_id and assigned_courier_id = v_courier_id;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'storagePath', null);
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED', 'storagePath', null);
+  end if;
+
+  if v_current_status <> 'en_route_to_dropoff' then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_DELIVERY_STATUS', 'storagePath', null);
+  end if;
+
+  if p_proof_type not in ('photo', 'signature') then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_FILE_TYPE', 'storagePath', null);
+  end if;
+
+  if p_mime_type = 'image/jpeg' then
+    v_extension := 'jpg';
+  elsif p_mime_type = 'image/png' then
+    v_extension := 'png';
+  else
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_FILE_TYPE', 'storagePath', null);
+  end if;
+
+  if p_file_size_bytes is null or p_file_size_bytes <= 0 or p_file_size_bytes > 10485760 then
+    return jsonb_build_object('success', false, 'errorCode', 'FILE_TOO_LARGE', 'storagePath', null);
+  end if;
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'storagePath', p_delivery_id::text || '/' || p_proof_type::text || '/' || gen_random_uuid()::text || '.' || v_extension
+  );
+end;
+$$;
+
+revoke execute on function courier_create_proof_upload(uuid, proof_file_type, text, bigint) from public;
+grant execute on function courier_create_proof_upload(uuid, proof_file_type, text, bigint) to authenticated;
+
+-- courier_finalize_proof_upload: persists the proof_files row after the
+-- client has uploaded to the authorized path. SECURITY INVOKER — relies on
+-- the existing proof_files_insert RLS policy. Verifies the storage object
+-- actually exists (a path the client never uploaded to is rejected, not
+-- trusted).
+--
+-- Phase 6.1: accepts optional photo metadata (width/height/image_hash,
+-- validated/bounded, never blindly trusted — true server-side derivation
+-- would require a Storage-triggered Edge Function with an image library,
+-- out of scope this phase) and, for signatures, required quality-validation
+-- inputs (stroke count / path length / bounding box). orientation is never
+-- accepted directly from the client; it's derived server-side from
+-- width/height, the one piece of this metadata Postgres can compute itself.
+create or replace function courier_finalize_proof_upload(
+  p_delivery_id uuid,
+  p_proof_type proof_file_type,
+  p_storage_path text,
+  p_mime_type text,
+  p_file_size_bytes bigint,
+  p_width integer default null,
+  p_height integer default null,
+  p_image_hash text default null,
+  p_stroke_count integer default null,
+  p_path_length double precision default null,
+  p_bbox_width double precision default null,
+  p_bbox_height double precision default null
+)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_current_status delivery_status;
+  v_expected_prefix text;
+  v_object_exists boolean;
+  v_photo_count integer;
+  v_orientation text;
+  v_proof_id uuid;
+  v_event_type text;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER', 'proof', null);
+  end if;
+
+  select status into v_current_status
+  from deliveries
+  where id = p_delivery_id and assigned_courier_id = v_courier_id;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'proof', null);
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED', 'proof', null);
+  end if;
+
+  if v_current_status <> 'en_route_to_dropoff' then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_DELIVERY_STATUS', 'proof', null);
+  end if;
+
+  v_expected_prefix := p_delivery_id::text || '/' || p_proof_type::text || '/';
+  if left(p_storage_path, length(v_expected_prefix)) <> v_expected_prefix then
+    return jsonb_build_object('success', false, 'errorCode', 'PROOF_PATH_MISMATCH', 'proof', null);
+  end if;
+
+  select exists (
+    select 1 from storage.objects
+    where bucket_id = 'delivery-proofs' and name = p_storage_path
+  ) into v_object_exists;
+
+  if not v_object_exists then
+    return jsonb_build_object('success', false, 'errorCode', 'UPLOAD_NOT_FOUND', 'proof', null);
+  end if;
+
+  if p_mime_type not in ('image/jpeg', 'image/png') then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_FILE_TYPE', 'proof', null);
+  end if;
+
+  if p_file_size_bytes is null or p_file_size_bytes <= 0 or p_file_size_bytes > 10485760 then
+    return jsonb_build_object('success', false, 'errorCode', 'FILE_TOO_LARGE', 'proof', null);
+  end if;
+
+  if (p_width is not null and (p_width <= 0 or p_width > 10000))
+    or (p_height is not null and (p_height <= 0 or p_height > 10000))
+    or (p_image_hash is not null and p_image_hash !~ '^[a-f0-9]{64}$')
+  then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_METADATA', 'proof', null);
+  end if;
+
+  v_orientation := case
+    when p_width is null or p_height is null then null
+    when p_width > p_height then 'landscape'
+    when p_width < p_height then 'portrait'
+    else 'square'
+  end;
+
+  if p_proof_type = 'photo' then
+    select count(*) into v_photo_count from proof_files where delivery_id = p_delivery_id and file_type = 'photo';
+    if v_photo_count >= 10 then
+      return jsonb_build_object('success', false, 'errorCode', 'PHOTO_LIMIT_REACHED', 'proof', null);
+    end if;
+  end if;
+
+  -- Signature quality: fail closed. A signature call missing any of these
+  -- inputs, or falling under the minimum thresholds, is rejected — the
+  -- client's own pre-check (see SignatureCaptureModal) is a UX convenience
+  -- only, never trusted as the actual gate.
+  if p_proof_type = 'signature' then
+    if p_stroke_count is null or p_path_length is null or p_bbox_width is null or p_bbox_height is null then
+      return jsonb_build_object('success', false, 'errorCode', 'SIGNATURE_TOO_SMALL', 'proof', null);
+    end if;
+    if p_stroke_count < 1
+      or p_path_length < 60
+      or sqrt(p_bbox_width ^ 2 + p_bbox_height ^ 2) < 40
+    then
+      return jsonb_build_object('success', false, 'errorCode', 'SIGNATURE_TOO_SMALL', 'proof', null);
+    end if;
+
+    delete from proof_files where delivery_id = p_delivery_id and file_type = 'signature';
+  end if;
+
+  insert into proof_files (
+    delivery_id, uploaded_by, file_type, storage_path, mime_type, file_size_bytes, width, height, orientation, image_hash
+  )
+  values (
+    p_delivery_id, auth.uid(), p_proof_type, p_storage_path, p_mime_type, p_file_size_bytes, p_width, p_height, v_orientation, p_image_hash
+  )
+  returning id into v_proof_id;
+
+  v_event_type := case when p_proof_type = 'photo' then 'delivery_photo_uploaded' else 'recipient_signature_captured' end;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status)
+  values (p_delivery_id, auth.uid(), v_event_type, v_current_status);
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'proof', (
+      select jsonb_build_object(
+        'id', p.id,
+        'deliveryId', p.delivery_id,
+        'proofType', p.file_type,
+        'storagePath', p.storage_path,
+        'mimeType', p.mime_type,
+        'fileSizeBytes', p.file_size_bytes,
+        'width', p.width,
+        'height', p.height,
+        'orientation', p.orientation,
+        'imageHash', p.image_hash,
+        'capturedAt', p.captured_at,
+        'createdAt', p.created_at
+      )
+      from proof_files p
+      where p.id = v_proof_id
+    )
+  );
+end;
+$$;
+
+revoke execute on function courier_finalize_proof_upload(
+  uuid, proof_file_type, text, text, bigint, integer, integer, text, integer, double precision, double precision, double precision
+) from public;
+grant execute on function courier_finalize_proof_upload(
+  uuid, proof_file_type, text, text, bigint, integer, integer, text, integer, double precision, double precision, double precision
+) to authenticated;
+
+-- courier_remove_proof_photo: removes a photo the courier has already
+-- finalized-uploaded, but only before the delivery is verified/marked
+-- delivered — once that happens, proof becomes the permanent record and no
+-- delete path exists for any role (see docs/SECURITY_GUIDE.md's retention
+-- policy). Hard-deletes the proof_files row; the underlying Storage object
+-- is left in place, consistent with the existing orphaned-retake limitation
+-- already documented for this bucket. SECURITY DEFINER: couriers have no
+-- direct DELETE grant on proof_files (no RLS policy permits it).
+create or replace function courier_remove_proof_photo(
+  p_delivery_id uuid,
+  p_proof_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_current_status delivery_status;
+  v_deleted_id uuid;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER');
+  end if;
+
+  select status into v_current_status
+  from deliveries
+  where id = p_delivery_id and assigned_courier_id = v_courier_id;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND');
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED');
+  end if;
+
+  if v_current_status <> 'en_route_to_dropoff' then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_DELIVERY_STATUS');
+  end if;
+
+  delete from proof_files
+  where id = p_proof_id and delivery_id = p_delivery_id and file_type = 'photo'
+  returning id into v_deleted_id;
+
+  if v_deleted_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'PROOF_NOT_FOUND');
+  end if;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status)
+  values (p_delivery_id, auth.uid(), 'delivery_photo_removed', v_current_status);
+
+  return jsonb_build_object('success', true, 'errorCode', null);
+end;
+$$;
+
+revoke execute on function courier_remove_proof_photo(uuid, uuid) from public;
+grant execute on function courier_remove_proof_photo(uuid, uuid) to authenticated;
+
+-- courier_get_delivery_proof_status: read-only readiness summary. Returns
+-- null (not a structured error) when the delivery doesn't exist or isn't
+-- the caller's — same convention as courier_get_assigned_deliveries().
+create or replace function courier_get_delivery_proof_status(p_delivery_id uuid)
+returns jsonb
+language plpgsql
+stable
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_status delivery_status;
+  v_courier_confirmed boolean;
+  v_recipient_name text;
+  v_delivery_notes text;
+  v_photo_count integer;
+  v_has_signature boolean;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return null;
+  end if;
+
+  select status, courier_confirmed, recipient_name, delivery_notes
+  into v_status, v_courier_confirmed, v_recipient_name, v_delivery_notes
+  from deliveries
+  where id = p_delivery_id and assigned_courier_id = v_courier_id;
+
+  if not found then
+    return null;
+  end if;
+
+  select count(*) filter (where file_type = 'photo'), bool_or(file_type = 'signature')
+  into v_photo_count, v_has_signature
+  from proof_files
+  where delivery_id = p_delivery_id;
+
+  return jsonb_build_object(
+    'deliveryId', p_delivery_id,
+    'photoCount', coalesce(v_photo_count, 0),
+    'hasSignature', coalesce(v_has_signature, false),
+    'courierConfirmed', v_courier_confirmed,
+    'canMarkDelivered', coalesce(v_photo_count, 0) >= 1 and coalesce(v_has_signature, false) and v_status = 'en_route_to_dropoff',
+    'recipientName', v_recipient_name,
+    'deliveryNotes', v_delivery_notes
+  );
+end;
+$$;
+
+revoke execute on function courier_get_delivery_proof_status(uuid) from public;
+grant execute on function courier_get_delivery_proof_status(uuid) to authenticated;
+
+-- courier_verify_proof_and_mark_delivered: the only remaining way a
+-- delivery reaches 'delivered'. SECURITY DEFINER — required for the same
+-- reason as courier_update_delivery_status (couriers have no direct UPDATE
+-- grant on deliveries).
+--
+-- Phase 6.1: in addition to the photo/signature count checks, re-validates
+-- every proof_files row's underlying Storage object immediately before
+-- marking delivered — object must exist, its recorded mime type and size
+-- must match what Storage itself reports, and its path must belong to this
+-- delivery. Fails closed (PROOF_INTEGRITY_FAILED) if anything doesn't
+-- match, rather than trusting the proof_files row alone.
+create or replace function courier_verify_proof_and_mark_delivered(
+  p_delivery_id uuid,
+  p_courier_confirmed boolean,
+  p_recipient_name text default null,
+  p_delivery_notes text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_current_status delivery_status;
+  v_photo_count integer;
+  v_has_signature boolean;
+  v_integrity_failures integer;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER', 'delivery', null);
+  end if;
+
+  select status into v_current_status
+  from deliveries
+  where id = p_delivery_id and assigned_courier_id = v_courier_id
+  for update;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'delivery', null);
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED', 'delivery', null);
+  end if;
+
+  if v_current_status <> 'en_route_to_dropoff' then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_DELIVERY_STATUS', 'delivery', null);
+  end if;
+
+  select count(*) filter (where file_type = 'photo'), bool_or(file_type = 'signature')
+  into v_photo_count, v_has_signature
+  from proof_files
+  where delivery_id = p_delivery_id;
+
+  if coalesce(v_photo_count, 0) < 1 then
+    return jsonb_build_object('success', false, 'errorCode', 'PHOTO_REQUIRED', 'delivery', null);
+  end if;
+
+  if not coalesce(v_has_signature, false) then
+    return jsonb_build_object('success', false, 'errorCode', 'SIGNATURE_REQUIRED', 'delivery', null);
+  end if;
+
+  if not coalesce(p_courier_confirmed, false) then
+    return jsonb_build_object('success', false, 'errorCode', 'COURIER_CONFIRMATION_REQUIRED', 'delivery', null);
+  end if;
+
+  select count(*) into v_integrity_failures
+  from proof_files p
+  left join storage.objects o
+    on o.bucket_id = 'delivery-proofs' and o.name = p.storage_path
+  where p.delivery_id = p_delivery_id
+    and not p.archived
+    and (
+      o.name is null
+      or (storage.foldername(o.name))[1] <> p_delivery_id::text
+      or (p.mime_type is not null and o.metadata->>'mimetype' is not null and o.metadata->>'mimetype' <> p.mime_type)
+      or (p.file_size_bytes is not null and o.metadata->>'size' is not null and (o.metadata->>'size')::bigint <> p.file_size_bytes)
+    );
+
+  if coalesce(v_integrity_failures, 0) > 0 then
+    return jsonb_build_object('success', false, 'errorCode', 'PROOF_INTEGRITY_FAILED', 'delivery', null);
+  end if;
+
+  update deliveries
+  set
+    status = 'delivered',
+    delivered_at = now(),
+    courier_confirmed = true,
+    recipient_name = p_recipient_name,
+    delivery_notes = p_delivery_notes,
+    proof_verified_at = now(),
+    proof_verified_by = auth.uid()
+  where id = p_delivery_id;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status, notes)
+  values (p_delivery_id, auth.uid(), 'proof_of_delivery_verified', 'delivered', 'Proof of delivery verified by courier');
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status)
+  values (p_delivery_id, auth.uid(), 'delivered', 'delivered');
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'delivery', (
+      select jsonb_build_object(
+        'id', d.id,
+        'status', d.status,
+        'urgency', d.urgency,
+        'itemType', d.item_type,
+        'itemDescription', d.item_description,
+        'pickupName', d.pickup_name,
+        'pickupAddress', d.pickup_address,
+        'pickupCity', d.pickup_city,
+        'pickupState', d.pickup_state,
+        'pickupZip', d.pickup_zip,
+        'dropoffName', d.dropoff_name,
+        'dropoffAddress', d.dropoff_address,
+        'dropoffCity', d.dropoff_city,
+        'dropoffState', d.dropoff_state,
+        'dropoffZip', d.dropoff_zip,
+        'recipientName', d.dropoff_contact_name,
+        'recipientPhone', d.dropoff_contact_phone,
+        'notes', d.special_instructions,
+        'scheduledAt', d.requested_pickup_at,
+        'assignedAt', (
+          select e.created_at
+          from delivery_events e
+          where e.delivery_id = d.id
+            and e.event_type in ('assigned', 'courier_assigned')
+          order by e.created_at desc
+          limit 1
+        ),
+        'pickedUpAt', d.picked_up_at,
+        'deliveredAt', d.delivered_at,
+        'createdAt', d.created_at
+      )
+      from deliveries d
+      where d.id = p_delivery_id
+    )
+  );
+end;
+$$;
+
+revoke execute on function courier_verify_proof_and_mark_delivered(uuid, boolean, text, text) from public;
+grant execute on function courier_verify_proof_and_mark_delivered(uuid, boolean, text, text) to authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Admin courier assignment (atomic)

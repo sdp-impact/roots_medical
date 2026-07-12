@@ -1,15 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { Ionicons } from '@expo/vector-icons';
 
-import { AppButton, AppCard, AppScreen, AppText, Banner, ConfirmModal, Pill, ScreenHeader } from '@/components';
+import {
+  AppButton,
+  AppCard,
+  AppScreen,
+  AppText,
+  Banner,
+  ConfirmModal,
+  Pill,
+  ProofChecklist,
+  PhotoCaptureCard,
+  ScreenHeader,
+  SignatureCaptureModal,
+} from '@/components';
 import { useConnectionWarning } from '@/hooks/useConnectionWarning';
 import {
   CourierDelivery,
   CourierDeliveryTransitionErrorCode,
+  DeliveryProofFile,
+  DeliveryProofStatus,
+  SignatureQualityMetrics,
+  VerifyDeliveryErrorCode,
+  createProofUpload,
   fetchCourierDeliveryDetail,
+  fetchDeliveryProofFiles,
+  fetchDeliveryProofStatus,
+  finalizeProofUpload,
+  isAllowedProofFileSize,
   updateCourierDeliveryStatus,
+  verifyProofAndMarkDelivered,
 } from '@/lib/courierQueries';
+import { computeImageHash } from '@/lib/proofMetadata';
+import { uploadProofFile } from '@/lib/proofStorage';
 import {
   courierNextAction,
   deliveryItemTypeLabel,
@@ -19,7 +44,7 @@ import {
   deliveryUrgencyTone,
 } from '@/lib/deliveryDisplay';
 import { subscribeToDeliveryEvents } from '@/lib/realtime';
-import { colors, spacing } from '@/theme';
+import { colors, radius, spacing } from '@/theme';
 
 // Bounds how stale this screen can be if the delivery is reassigned away
 // while it's open — see the platform-limitation note on
@@ -30,9 +55,11 @@ const RECONCILE_INTERVAL_MS = 45000;
 const GENERIC_LOAD_ERROR = "We couldn't load your deliveries. Please try again.";
 const GENERIC_UPDATE_ERROR = "We couldn't update this delivery. Please try again.";
 const NOT_AVAILABLE_ERROR = 'This delivery is no longer available to your account.';
+const PROOF_INCOMPLETE_ERROR =
+  'Proof of delivery is incomplete. Add the required photo and signature before completing this delivery.';
+const SIGNATURE_SAVE_ERROR = "We couldn't save the signature. Please try again.";
+const PHOTO_UPLOAD_ERROR = "We couldn't upload the delivery photo. Check your connection and try again.";
 
-// Maps the RPC's stable error codes to the exact user-facing copy required —
-// never the raw code or a database message.
 function transitionErrorMessage(code: CourierDeliveryTransitionErrorCode): string {
   switch (code) {
     case 'DELIVERY_NOT_FOUND':
@@ -44,6 +71,27 @@ function transitionErrorMessage(code: CourierDeliveryTransitionErrorCode): strin
       return "This delivery's status changed. Please refresh and try again.";
     default:
       return GENERIC_UPDATE_ERROR;
+  }
+}
+
+function verifyErrorMessage(code: VerifyDeliveryErrorCode): string {
+  switch (code) {
+    case 'DELIVERY_NOT_FOUND':
+    case 'NOT_A_COURIER':
+      return NOT_AVAILABLE_ERROR;
+    case 'DELIVERY_LOCKED':
+      return 'This delivery has already been completed or cancelled.';
+    case 'INVALID_DELIVERY_STATUS':
+      return "This delivery's status changed. Please refresh and try again.";
+    case 'PHOTO_REQUIRED':
+    case 'SIGNATURE_REQUIRED':
+      return PROOF_INCOMPLETE_ERROR;
+    case 'COURIER_CONFIRMATION_REQUIRED':
+      return 'Please confirm the delivery before completing it.';
+    case 'PROOF_INTEGRITY_FAILED':
+      return "We couldn't verify your uploaded proof. Please retake the photo and signature, then try again.";
+    default:
+      return "We couldn't verify this delivery. Your proof has not been marked complete. Please try again.";
   }
 }
 
@@ -68,6 +116,22 @@ export default function CourierJobDetailScreen() {
   const [confirmVisible, setConfirmVisible] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  // Proof of delivery (only ever populated while status === 'en_route_to_dropoff').
+  const [proofStatus, setProofStatus] = useState<DeliveryProofStatus | null>(null);
+  const [proofPhotos, setProofPhotos] = useState<DeliveryProofFile[]>([]);
+  const [proofSignature, setProofSignature] = useState<DeliveryProofFile | null>(null);
+  const [confirmChecked, setConfirmChecked] = useState(false);
+  const [recipientNameInput, setRecipientNameInput] = useState('');
+  const [deliveryNotesInput, setDeliveryNotesInput] = useState('');
+
+  const [signatureModalVisible, setSignatureModalVisible] = useState(false);
+  const [savingSignature, setSavingSignature] = useState(false);
+  const [signatureError, setSignatureError] = useState<string | null>(null);
+
+  const [verifyModalVisible, setVerifyModalVisible] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
 
   const { showConnectionWarning, handleConnectionStateChange } = useConnectionWarning();
 
@@ -99,6 +163,22 @@ export default function CourierJobDetailScreen() {
     setNotAvailable(false);
 
     const result = await fetchCourierDeliveryDetail(deliveryId);
+
+    if (result.delivery?.status === 'en_route_to_dropoff') {
+      const [statusResult, filesResult] = await Promise.all([
+        fetchDeliveryProofStatus(deliveryId),
+        fetchDeliveryProofFiles(deliveryId),
+      ]);
+      if (isMountedRef.current) {
+        setProofStatus(statusResult.status);
+        setProofPhotos(filesResult.photos);
+        setProofSignature(filesResult.signature);
+      }
+    } else if (isMountedRef.current) {
+      setProofStatus(null);
+      setProofPhotos([]);
+      setProofSignature(null);
+    }
 
     isFetchingRef.current = false;
     if (!isMountedRef.current) return;
@@ -137,6 +217,7 @@ export default function CourierJobDetailScreen() {
   }, [deliveryId, load, handleConnectionStateChange]);
 
   const action = delivery ? courierNextAction[delivery.status] : undefined;
+  const isProofStage = delivery?.status === 'en_route_to_dropoff';
 
   const handleConfirmAction = async () => {
     if (!delivery || !action || updating) return;
@@ -159,9 +240,132 @@ export default function CourierJobDetailScreen() {
     }
 
     setConfirmVisible(false);
-    // Reflects the updated status/timestamps immediately; the Jobs list and
-    // the Profile sign-out precheck each refresh independently on their own
-    // next focus, so they can't drift from this screen's view.
+    if (result.delivery) setDelivery(result.delivery);
+  };
+
+  const handlePhotoAdded = (photo: DeliveryProofFile) => {
+    setProofPhotos((prev) => [...prev, photo]);
+    setProofStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            photoCount: prev.photoCount + 1,
+            canMarkDelivered: prev.photoCount + 1 >= 1 && prev.hasSignature,
+          }
+        : prev
+    );
+  };
+
+  const handlePhotoRemoved = (proofId: string) => {
+    setProofPhotos((prev) => prev.filter((photo) => photo.id !== proofId));
+    setProofStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            photoCount: Math.max(0, prev.photoCount - 1),
+            canMarkDelivered: prev.photoCount - 1 >= 1 && prev.hasSignature,
+          }
+        : prev
+    );
+  };
+
+  const handleSaveSignature = async (dataUri: string, metrics: SignatureQualityMetrics) => {
+    if (!delivery || savingSignature) return;
+    setSavingSignature(true);
+    setSignatureError(null);
+
+    try {
+      const response = await fetch(dataUri);
+      const blob = await response.blob();
+
+      if (!isAllowedProofFileSize(blob.size)) {
+        setSavingSignature(false);
+        setSignatureError(SIGNATURE_SAVE_ERROR);
+        return;
+      }
+
+      const imageHash = await computeImageHash(blob);
+
+      const uploadIntent = await createProofUpload(delivery.id, 'signature', 'image/png', blob.size);
+      if (uploadIntent.errorCode || !uploadIntent.storagePath) {
+        setSavingSignature(false);
+        setSignatureError(SIGNATURE_SAVE_ERROR);
+        return;
+      }
+
+      const uploadResult = await uploadProofFile(uploadIntent.storagePath, blob, 'image/png');
+      if (uploadResult.error) {
+        setSavingSignature(false);
+        setSignatureError(SIGNATURE_SAVE_ERROR);
+        return;
+      }
+
+      const finalizeResult = await finalizeProofUpload(
+        delivery.id,
+        'signature',
+        uploadIntent.storagePath,
+        'image/png',
+        blob.size,
+        { imageHash: imageHash ?? undefined },
+        {
+          strokeCount: metrics.strokeCount,
+          pathLength: metrics.pathLength,
+          bboxWidth: metrics.bboxWidth,
+          bboxHeight: metrics.bboxHeight,
+        }
+      );
+
+      setSavingSignature(false);
+
+      if (finalizeResult.errorCode === 'SIGNATURE_TOO_SMALL') {
+        setSignatureError('Please have the recipient provide a fuller signature before saving.');
+        return;
+      }
+
+      if (finalizeResult.errorCode || !finalizeResult.proof) {
+        setSignatureError(SIGNATURE_SAVE_ERROR);
+        return;
+      }
+
+      setProofSignature(finalizeResult.proof);
+      setProofStatus((prev) =>
+        prev ? { ...prev, hasSignature: true, canMarkDelivered: prev.photoCount >= 1 } : prev
+      );
+      setSignatureModalVisible(false);
+    } catch {
+      setSavingSignature(false);
+      setSignatureError(SIGNATURE_SAVE_ERROR);
+    }
+  };
+
+  const handleVerifyAndDeliver = async () => {
+    if (!delivery || verifying) return;
+    setVerifying(true);
+    setVerifyError(null);
+
+    const result = await verifyProofAndMarkDelivered(
+      delivery.id,
+      confirmChecked,
+      recipientNameInput.trim() || null,
+      deliveryNotesInput.trim() || null
+    );
+
+    setVerifying(false);
+
+    if (result.errorCode) {
+      setVerifyError(verifyErrorMessage(result.errorCode));
+      return;
+    }
+
+    if (result.error) {
+      console.warn('Failed to verify proof and mark delivered:', result.error);
+      setVerifyError("We couldn't verify this delivery. Your proof has not been marked complete. Please try again.");
+      return;
+    }
+
+    setVerifyModalVisible(false);
+    // The Jobs list and the Profile sign-out precheck each refresh
+    // independently on their own next focus, so they can't drift from this.
     if (result.delivery) setDelivery(result.delivery);
   };
 
@@ -285,7 +489,110 @@ export default function CourierJobDetailScreen() {
           ) : null}
         </AppCard>
 
-        {action ? (
+        {isProofStage ? (
+          <View style={styles.section}>
+            <AppText variant="title" style={styles.sectionTitle}>
+              Proof of Delivery
+            </AppText>
+
+            <AppCard variant="panel" style={styles.proofCard}>
+              <ProofChecklist
+                photoComplete={(proofStatus?.photoCount ?? 0) >= 1}
+                signatureComplete={proofStatus?.hasSignature ?? false}
+                confirmationComplete={confirmChecked}
+              />
+            </AppCard>
+
+            <View style={styles.proofCard}>
+              <PhotoCaptureCard
+                deliveryId={delivery.id}
+                photos={proofPhotos}
+                onPhotoAdded={handlePhotoAdded}
+                onPhotoRemoved={handlePhotoRemoved}
+              />
+            </View>
+
+            <AppCard variant="panel" style={styles.proofCard}>
+              <AppText variant="label">RECIPIENT SIGNATURE</AppText>
+              <AppText variant="bodyMuted">
+                {proofSignature
+                  ? 'Signature captured.'
+                  : 'Ask the recipient to sign to confirm receipt of the delivery.'}
+              </AppText>
+              <AppButton
+                label={proofSignature ? 'Replace Signature' : 'Capture Signature'}
+                variant="outline"
+                onPress={() => {
+                  setSignatureError(null);
+                  setSignatureModalVisible(true);
+                }}
+              />
+            </AppCard>
+
+            <AppCard variant="panel" style={styles.proofCard}>
+              <AppText variant="label" nativeID="recipientNameLabel">
+                RECIPIENT NAME (OPTIONAL)
+              </AppText>
+              <TextInput
+                value={recipientNameInput}
+                onChangeText={setRecipientNameInput}
+                placeholder="Who received the delivery"
+                placeholderTextColor={colors.textMuted}
+                style={styles.input}
+                accessibilityLabel="Recipient name (optional)"
+                accessibilityLabelledBy="recipientNameLabel"
+              />
+              <AppText variant="label" nativeID="deliveryNotesLabel">
+                DELIVERY NOTES (OPTIONAL)
+              </AppText>
+              <TextInput
+                value={deliveryNotesInput}
+                onChangeText={setDeliveryNotesInput}
+                placeholder="Anything notable about this delivery"
+                placeholderTextColor={colors.textMuted}
+                style={[styles.input, styles.textArea]}
+                multiline
+                accessibilityLabel="Delivery notes (optional)"
+                accessibilityLabelledBy="deliveryNotesLabel"
+              />
+            </AppCard>
+
+            <Pressable
+              onPress={() => setConfirmChecked((checked) => !checked)}
+              style={styles.confirmRow}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: confirmChecked }}
+              accessibilityLabel="I confirm that this delivery was completed at the correct location and according to the delivery instructions."
+            >
+              <Ionicons
+                name={confirmChecked ? 'checkbox' : 'square-outline'}
+                size={22}
+                color={confirmChecked ? colors.maroon : colors.textMuted}
+              />
+              <AppText variant="body" style={styles.confirmText}>
+                I confirm that this delivery was completed at the correct location and according to the delivery
+                instructions.
+              </AppText>
+            </Pressable>
+
+            <AppButton
+              label="Verify & Mark Delivered"
+              size="lg"
+              fullWidth
+              disabled={!proofStatus?.canMarkDelivered || !confirmChecked}
+              style={styles.actionButton}
+              accessibilityHint={
+                !proofStatus?.canMarkDelivered || !confirmChecked
+                  ? 'Add the required photo, signature, and confirmation before this is available.'
+                  : undefined
+              }
+              onPress={() => {
+                setVerifyError(null);
+                setVerifyModalVisible(true);
+              }}
+            />
+          </View>
+        ) : action ? (
           <AppButton
             label={action.buttonLabel}
             size="lg"
@@ -312,6 +619,26 @@ export default function CourierJobDetailScreen() {
           error={updateError}
         />
       ) : null}
+
+      <SignatureCaptureModal
+        visible={signatureModalVisible}
+        onCancel={() => setSignatureModalVisible(false)}
+        onSave={handleSaveSignature}
+        saving={savingSignature}
+        error={signatureError}
+      />
+
+      <ConfirmModal
+        visible={verifyModalVisible}
+        title="Confirm delivery"
+        message="Confirm that the proof is correct and this delivery has been successfully completed. This action cannot be undone by the courier."
+        primaryLabel="Verify & Mark Delivered"
+        primaryLoading={verifying}
+        onPrimary={handleVerifyAndDeliver}
+        secondaryLabel="Cancel"
+        onSecondary={verifying ? undefined : () => setVerifyModalVisible(false)}
+        error={verifyError}
+      />
     </AppScreen>
   );
 }
@@ -332,6 +659,36 @@ const styles = StyleSheet.create({
   section: {
     marginBottom: spacing.lg,
     gap: spacing.xs,
+  },
+  sectionTitle: {
+    marginBottom: spacing.sm,
+  },
+  proofCard: {
+    marginBottom: spacing.md,
+    gap: spacing.sm,
+  },
+  input: {
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.divider,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    color: colors.textPrimary,
+    fontSize: 15,
+  },
+  textArea: {
+    minHeight: 72,
+    textAlignVertical: 'top',
+  },
+  confirmRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+    marginBottom: spacing.lg,
+  },
+  confirmText: {
+    flex: 1,
   },
   errorText: {
     color: colors.danger,

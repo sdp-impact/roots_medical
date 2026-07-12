@@ -47,10 +47,15 @@ export const deliveryEventLabel: Record<string, string> = {
   delivery_requested: 'Delivery requested',
   assigned: 'Courier assigned',
   courier_assigned: 'Courier assigned',
+  courier_reassigned: 'Courier reassigned',
   courier_accepted: 'Courier accepted job',
   en_route_to_pickup: 'Courier en route to pickup',
   picked_up: 'Package picked up',
   en_route_to_dropoff: 'En route to drop-off',
+  delivery_photo_uploaded: 'Delivery photo uploaded',
+  delivery_photo_removed: 'Delivery photo removed',
+  recipient_signature_captured: 'Recipient signature captured',
+  proof_of_delivery_verified: 'Proof of delivery verified',
   delivered: 'Delivered',
   exception_reported: 'Exception reported',
   cancelled: 'Delivery cancelled',
@@ -73,11 +78,17 @@ export interface CourierDeliveryAction {
   confirmMessage: string;
 }
 
-// The only forward path this schema's delivery_status enum supports for a
-// courier — there is no distinct "accepted" state separate from "assigned"
-// (see the SQL comment on courier_update_delivery_status() in
-// supabase/schema.sql). Statuses with no entry here (requested, delivered,
-// exception, cancelled) have no courier-initiated next action.
+// The forward path this schema's delivery_status enum supports for a
+// courier via the simple confirm-and-transition flow — there is no
+// distinct "accepted" state separate from "assigned" (see the SQL comment
+// on courier_update_delivery_status() in supabase/schema.sql). Statuses
+// with no entry here have no *simple* courier-initiated next action:
+// 'requested'/'delivered'/'exception'/'cancelled' have none at all, and
+// 'en_route_to_dropoff' deliberately has none here — that stage requires
+// the full proof-of-delivery flow (see ProofChecklist / the delivery
+// detail screen), not a one-tap confirm modal, so
+// courier_update_delivery_status() no longer even accepts a transition out
+// of it (see supabase/schema.sql — Phase 6).
 export const courierNextAction: Partial<Record<DeliveryStatus, CourierDeliveryAction>> = {
   assigned: {
     nextStatus: 'en_route_to_pickup',
@@ -96,12 +107,6 @@ export const courierNextAction: Partial<Record<DeliveryStatus, CourierDeliveryAc
     buttonLabel: 'Start Delivery',
     confirmTitle: 'Start delivery',
     confirmMessage: 'Confirm that you are heading to the drop-off location.',
-  },
-  en_route_to_dropoff: {
-    nextStatus: 'delivered',
-    buttonLabel: 'Mark Delivered',
-    confirmTitle: 'Confirm delivery',
-    confirmMessage: 'Confirm that this delivery has been successfully delivered.',
   },
 };
 

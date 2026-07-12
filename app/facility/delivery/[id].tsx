@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 
-import { AppCard, AppScreen, AppText, EventTimeline, Pill, ScreenHeader } from '@/components';
+import { AppCard, AppScreen, AppText, EventTimeline, Pill, ProofReviewSection, ScreenHeader } from '@/components';
 import { supabase } from '@/lib/supabase';
 import {
   deliveryItemTypeLabel,
@@ -126,6 +126,14 @@ export default function FacilityDeliveryDetailScreen() {
           <AppText variant="body">{delivery.special_instructions}</AppText>
         </AppCard>
       ) : null}
+
+      <ProofReviewSection
+        deliveryId={delivery.id}
+        courierConfirmed={delivery.courier_confirmed}
+        recipientName={delivery.recipient_name}
+        deliveryNotes={delivery.delivery_notes}
+        proofVerifiedAt={delivery.proof_verified_at}
+      />
 
       <View style={styles.section}>
         <AppText variant="title" style={styles.sectionTitle}>

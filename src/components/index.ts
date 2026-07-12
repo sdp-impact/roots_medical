@@ -11,3 +11,7 @@ export { EventTimeline } from './EventTimeline';
 export { ConfirmModal } from './ConfirmModal';
 export { Banner } from './Banner';
 export type { BannerData, BannerTone } from './Banner';
+export { PhotoCaptureCard } from './PhotoCaptureCard';
+export { SignatureCaptureModal } from './SignatureCaptureModal';
+export { ProofChecklist } from './ProofChecklist';
+export { ProofReviewSection } from './ProofReviewSection';
