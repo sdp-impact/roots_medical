@@ -1,4 +1,5 @@
 import { Modal, StyleSheet, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, radius, spacing } from '@/theme';
 import { AppButton } from './AppButton';
@@ -29,10 +30,16 @@ export function ConfirmModal({
   onSecondary,
   error,
 }: ConfirmModalProps) {
+  // RN's Modal portals outside AppScreen's SafeAreaView, so it never
+  // inherits that safe-area handling — without this, the sheet's bottom
+  // padding is a flat spacing.xl regardless of the device's home-indicator/
+  // gesture-bar inset, the same class of bug fixed in AppScreen.tsx.
+  const insets = useSafeAreaInsets();
+
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onSecondary}>
       <View style={styles.backdrop}>
-        <View style={styles.sheet}>
+        <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.xl }]}>
           <AppText variant="title">{title}</AppText>
           <AppText variant="bodyMuted" style={styles.message}>
             {message}

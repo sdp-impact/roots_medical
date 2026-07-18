@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { ActivityIndicator, FlatList, RefreshControl, StyleSheet, TextInput, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppButton, AppCard, AppScreen, AppText, ScreenHeader } from '@/components';
 import { useAuth } from '@/hooks/useAuth';
@@ -34,6 +35,7 @@ function formatValue(value: Record<string, unknown> | null): string | null {
 
 export default function AdminAuditLogScreen() {
   const { profile } = useAuth();
+  const insets = useSafeAreaInsets();
   const [entries, setEntries] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -147,39 +149,38 @@ export default function AdminAuditLogScreen() {
           <AppText style={styles.errorText}>{error}</AppText>
         </AppCard>
       ) : (
-        <ScrollView
+        <FlatList
+          style={styles.list}
+          data={entries}
+          keyExtractor={(entry) => entry.id}
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.listContent, { paddingBottom: insets.bottom + spacing.md }]}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} tintColor={colors.maroon} />}
-        >
-          {entries.length === 0 ? (
+          renderItem={({ item: entry }) => (
+            <AppCard variant="panel">
+              <View style={styles.entryHeaderRow}>
+                <AppText variant="subtitle">{entry.action}</AppText>
+                <AppText variant="caption">{formatTime(entry.occurred_at)}</AppText>
+              </View>
+              <AppText variant="caption">
+                {entry.entity_type}
+                {entry.entity_id ? ` · ${entry.entity_id.slice(0, 8)}` : ''}
+                {entry.actor_role ? ` · by ${entry.actor_role}` : ''}
+              </AppText>
+              {entry.new_value ? (
+                <AppText variant="bodyMuted" style={styles.valueText}>
+                  {formatValue(entry.new_value)}
+                </AppText>
+              ) : null}
+            </AppCard>
+          )}
+          ListEmptyComponent={
             <AppCard variant="outline">
               <AppText variant="subtitle">No audit entries found</AppText>
               <AppText variant="bodyMuted">Try a different filter.</AppText>
             </AppCard>
-          ) : (
-            <View style={styles.list}>
-              {entries.map((entry) => (
-                <AppCard key={entry.id} variant="panel">
-                  <View style={styles.entryHeaderRow}>
-                    <AppText variant="subtitle">{entry.action}</AppText>
-                    <AppText variant="caption">{formatTime(entry.occurred_at)}</AppText>
-                  </View>
-                  <AppText variant="caption">
-                    {entry.entity_type}
-                    {entry.entity_id ? ` · ${entry.entity_id.slice(0, 8)}` : ''}
-                    {entry.actor_role ? ` · by ${entry.actor_role}` : ''}
-                  </AppText>
-                  {entry.new_value ? (
-                    <AppText variant="bodyMuted" style={styles.valueText}>
-                      {formatValue(entry.new_value)}
-                    </AppText>
-                  ) : null}
-                </AppCard>
-              ))}
-            </View>
-          )}
-        </ScrollView>
+          }
+        />
       )}
     </AppScreen>
   );
@@ -205,10 +206,10 @@ const styles = StyleSheet.create({
   loading: {
     marginTop: spacing['2xl'],
   },
-  scrollContent: {
-    paddingBottom: spacing['3xl'],
-  },
   list: {
+    flex: 1,
+  },
+  listContent: {
     gap: spacing.md,
   },
   entryHeaderRow: {

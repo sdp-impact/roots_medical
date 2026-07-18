@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  FlatList,
   Pressable,
   RefreshControl,
-  ScrollView,
   StyleSheet,
   TextInput,
   View,
 } from 'react-native';
 import { router } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   AppButton,
@@ -150,6 +151,7 @@ function detectStatusChangeEvents(
 
 export default function AdminDeliveriesScreen() {
   const { profile } = useAuth();
+  const insets = useSafeAreaInsets();
   const [filter, setFilter] = useState<FilterValue>('all');
   const [deliveries, setDeliveries] = useState<DeliveryWithRelations[]>([]);
   const [slaByDeliveryId, setSlaByDeliveryId] = useState<Record<string, SlaOverviewRow>>({});
@@ -455,33 +457,31 @@ export default function AdminDeliveriesScreen() {
           <AppText style={styles.errorText}>{error}</AppText>
         </AppCard>
       ) : (
-        <ScrollView
+        <FlatList
+          style={styles.list}
+          data={visibleDeliveries}
+          keyExtractor={(delivery) => delivery.id}
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.listContent, { paddingBottom: insets.bottom + spacing.md }]}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={() => load(filter)} tintColor={colors.maroon} />
           }
-        >
-          {visibleDeliveries.length === 0 ? (
+          renderItem={({ item: delivery }) => (
+            <DeliverySummaryRow
+              delivery={delivery}
+              facilityName={delivery.facilities?.name}
+              courierName={delivery.couriers?.profiles?.full_name ?? undefined}
+              slaStatus={slaByDeliveryId[delivery.id]?.slaStatus}
+              onPress={() => router.push(`/admin/delivery/${delivery.id}`)}
+            />
+          )}
+          ListEmptyComponent={
             <AppCard variant="outline">
               <AppText variant="subtitle">No deliveries found</AppText>
               <AppText variant="bodyMuted">Try a different filter or search term.</AppText>
             </AppCard>
-          ) : (
-            <View style={styles.list}>
-              {visibleDeliveries.map((delivery) => (
-                <DeliverySummaryRow
-                  key={delivery.id}
-                  delivery={delivery}
-                  facilityName={delivery.facilities?.name}
-                  courierName={delivery.couriers?.profiles?.full_name ?? undefined}
-                  slaStatus={slaByDeliveryId[delivery.id]?.slaStatus}
-                  onPress={() => router.push(`/admin/delivery/${delivery.id}`)}
-                />
-              ))}
-            </View>
-          )}
-        </ScrollView>
+          }
+        />
       )}
     </AppScreen>
   );
@@ -540,10 +540,10 @@ const styles = StyleSheet.create({
   loading: {
     marginTop: spacing['2xl'],
   },
-  scrollContent: {
-    paddingBottom: spacing['3xl'],
-  },
   list: {
+    flex: 1,
+  },
+  listContent: {
     gap: spacing.md,
   },
   errorText: {

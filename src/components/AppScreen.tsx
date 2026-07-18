@@ -12,10 +12,6 @@ interface AppScreenProps extends PropsWithChildren {
 }
 
 export function AppScreen({ children, scroll = true, padded = true, style }: AppScreenProps) {
-  const content = (
-    <View style={[padded && styles.padded, style]}>{children}</View>
-  );
-
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right', 'bottom']}>
       <StatusBar style="light" />
@@ -24,10 +20,15 @@ export function AppScreen({ children, scroll = true, padded = true, style }: App
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
         >
-          {content}
+          <View style={[padded && styles.padded, style]}>{children}</View>
         </ScrollView>
       ) : (
-        <View style={styles.flex}>{content}</View>
+        // flex: 1 here is load-bearing: a screen with scroll={false} typically
+        // hosts its own bounded, internally-scrolling FlatList/ScrollView. Without
+        // flex: 1 on this container, it sizes to content instead of the available
+        // viewport, so that inner list never becomes height-bounded and never
+        // actually scrolls, regardless of what the list itself does.
+        <View style={[styles.flex, padded && styles.padded, style]}>{children}</View>
       )}
     </SafeAreaView>
   );
