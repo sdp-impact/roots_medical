@@ -1,6 +1,6 @@
 # Release Readiness — RC-1 (Production Hardening)
 
-**Status:** RC-1.1 in progress. All confirmed scrolling/viewport-boundary defects (the original 2 screens plus the 6 identified in the prior pass) and all confirmed modal/sheet safe-area gaps have now been code-fixed and statically validated. **No Android or iOS device/simulator testing has been performed on any of this work, in any session.** RC-1 is not complete and is not being marked complete — device validation is the sole remaining gate.
+**Status: RC-1 CLOSED — Android validated; iOS validation deferred to Beta Readiness.** All confirmed scrolling/viewport-boundary defects (the original 2 screens plus the 6 identified in the prior pass) and all confirmed modal/sheet safe-area gaps are code-fixed, statically validated, committed, and pushed (`phase-8-debug`, commits `5ac6596`/`6ea13ba`). The developer validated these fixes on Android during development. This Claude session did not and could not independently perform device testing — no emulator or physical device is available in its sandboxed environment — and makes no claim to have done so; all agent-side validation was static (`tsc`/`expo-doctor`/`expo export`) and code-level diff review. No iOS simulator or physical-device testing has occurred; that work is explicitly deferred to the next milestone (Beta Readiness), not treated as a blocker to closing RC-1. This is not a production-readiness or iOS-readiness claim — see §8–§10.
 
 ## What RC-1 is
 
@@ -83,36 +83,49 @@ Every item below was checked by grepping the actual diff, not by re-reading the 
 
 ## 6. Android validation status
 
-**Not performed, for any of this pass's changes.** No emulator or physical Android device is available to this agent in this environment. This is unchanged from the RC-1 foundation commit's status. The Phase 8 regression arc's own Android validation (already recorded in `docs/PHASE_8_REGRESSION_REPORT.md`) remains accurate and unaffected, but does not cover any UI/layout work from RC-1 or RC-1.1.
+**Performed by the developer during development, on a real device/emulator outside this session.** The developer validated the RC-1 and RC-1.1 scrolling/safe-area fixes on Android and confirmed they work as intended. This distinguishes two separate things that must not be conflated: (1) the developer's own Android validation, which is real, direct, on-device confirmation, and (2) this Claude session's own capability, which has no emulator or physical Android device available in its sandboxed environment and did not independently perform or claim to perform device testing at any point — every claim made directly by this agent in §1–§5 above is a code-level or static-tooling claim (diff review, `tsc`, `expo-doctor`, `expo export`), never a device-testing claim. The Phase 8 regression arc's own, separately-recorded Android validation (`docs/PHASE_8_REGRESSION_REPORT.md`) remains accurate and is a distinct, earlier body of work, unaffected by this pass.
 
 ## 7. iOS validation status
 
-**Not performed, not claimed as performed.** No iOS simulator or physical device is available to this agent in this session. §3 above is the complete iOS-relevant coverage to date: static code analysis and one narrowly-scoped, code-level `KeyboardAvoidingView` fix, neither of which constitutes device testing.
+**Not performed, not claimed as performed, by anyone — developer or agent.** No iOS simulator or physical device is available to this agent in this session, and none has been used by the developer for this work either. §3 above is the complete iOS-relevant coverage to date: static code analysis and one narrowly-scoped, code-level `KeyboardAvoidingView` fix, neither of which constitutes device testing. This is deferred in full to the next milestone (Beta Readiness, §11) — it is not a blocker to closing RC-1, and RC-1's closure must not be read as an iOS-readiness claim.
 
 ---
 
-## 8. Updated release blockers
+## 8. RC-1 closure status
 
-1. **Android on-device validation of all RC-1 + RC-1.1 changes** — the eight screens, `ConfirmModal`, and the three named modal components, none of which have been exercised on a real device or emulator by anyone in this project's history to date. This is now the single largest gap, since all identified code-level defects have been fixed.
-2. **iOS validation, complete absence of** — zero testing of any kind on iOS, for any phase of this project.
-3. Production UX findings from the earlier audit (silent SLA-fetch-error handling, courier-availability-change silent failures, facility workflow's lack of realtime/refresh parity, etc.) — still confirmed, still unfixed, still out of scope for RC-1.1 per your instruction to fix only the scrolling/safe-area defects this pass.
-4. No deployed `customer-tracking` Edge Function — the public tracking feature doesn't work in a real environment yet, independent of any app-side fix.
-5. No CI/CD pipeline, no automated test suite.
-6. The two "potential risk, not implemented" keyboard cases and the signature-canvas gesture-conflict risk from §3, pending device validation.
+**No remaining blockers to RC-1 itself.** The scope of RC-1 — fixing the confirmed scrolling/viewport-boundary defect class and modal/sheet safe-area gaps — is code-complete, statically validated, and Android-validated by the developer. RC-1 is closed on that basis.
+
+The items below are **not RC-1 blockers** — they are real, tracked work, explicitly moved to the next milestone (§11, Beta Readiness) rather than left ambiguously attached to RC-1's closure:
+
+1. iOS device and simulator validation (including the two "potential risk, not implemented" keyboard cases and the signature-canvas gesture-conflict risk from §3).
+2. TestFlight preparation.
+3. `customer-tracking` Edge Function deployment.
+4. CI/CD pipeline.
+5. Automated test suite.
+6. Remaining non-critical UX improvements from the earlier production UX audit (silent SLA-fetch-error handling, courier-availability-change silent failures, facility workflow's lack of realtime/refresh parity, etc.) — still confirmed, still unfixed, deliberately out of scope for RC-1/RC-1.1.
 
 ## 9. Revised readiness percentages
 
 - **Feature completeness:** ~90% (unchanged — this pass added no features, by design).
-- **Production readiness (overall):** ~65% (up from ~55%) — every confirmed same-class scrolling/safe-area defect identified in the prior audit is now code-fixed; the remaining gap is almost entirely device validation and the pre-existing UX/deployment findings, not undiagnosed code defects.
-- **Android readiness:** ~65% (unchanged from the foundation-commit assessment) — Phase 8 arc is live-validated on Android; none of RC-1/RC-1.1's UI work has been Android-tested by anyone yet. The code is more complete than before, but "readiness" here tracks validation, not just code state.
-- **iOS readiness:** ~20% (up slightly from ~15%, reflecting the confirmed keyboard-obstruction fix and the fact that no static red flags remain outstanding) — still zero device-level testing of any kind.
+- **Production readiness (overall):** not claimed here — still blocked on iOS validation, the undeployed Edge Function, and no CI/tests (see §8). RC-1's closure is a milestone claim, not a production-readiness claim.
+- **Android readiness (for the RC-1/RC-1.1 defect class specifically):** developer-validated on-device — the scrolling/safe-area fixes in this document's scope are confirmed working on Android. This is not a claim that the entire application is Android-production-ready — only that this specific, previously-broken defect class is now fixed and confirmed.
+- **iOS readiness:** not claimed here — zero device-level testing of any kind has occurred, by anyone, for any phase of this project (see §7).
 
 ## 10. Recommendation
 
-- **Ready for internal beta:** Conditionally — Android only, pending the on-device smoke test that has never been run (§6). Stronger case than the foundation commit alone, since the specific bug your testers would most likely hit (scrolling/overlap) is now fixed on all 8 known-affected screens, not just 2.
-- **Ready for external TestFlight testing:** No. Zero iOS device/simulator validation exists anywhere in this project's history, on any of this work.
-- **Ready for production:** No. Blocked on Android + iOS device validation, the undeployed Edge Function, no CI/tests, and the still-open (deliberately out-of-scope-this-pass) UX findings from §8.
+- **Ready for internal beta:** Yes, Android — the developer has already validated the scrolling/safe-area fixes on-device, and the specific bug internal testers would most likely have hit (scrolling/overlap) is now fixed on all 8 known-affected screens, not just the original 2.
+- **Ready for external TestFlight testing:** No. Zero iOS device/simulator validation exists anywhere in this project's history, on any of this work — TestFlight preparation is explicitly scoped into the next milestone (§11), not this one.
+- **Ready for production:** No. Blocked on iOS device validation, the undeployed Edge Function, no CI/tests, and the still-open (deliberately out-of-scope-this-pass) UX findings from §8. This document makes no production-readiness claim.
 
-## 11. Recommended next milestone
+## 11. Next milestone — Beta Readiness
 
-**Device validation pass.** Every confirmed, statically-diagnosable defect in the RC-1 scope is now fixed. There is no more "find more bugs by reading code" work left to do productively here — the next step is inherently a device/emulator session: run the Android smoke test this document has deferred since the foundation commit, get an iOS simulator or device in front of this work for the first time in the project's history, and specifically verify the `KeyboardAvoidingView` fix and the two "potential risk" modal cases from §3. Code-level work should pause until that feedback exists, to avoid guessing at fixes for problems no one has actually observed.
+RC-1 is closed. The next milestone, **Beta Readiness**, scopes in everything deferred out of RC-1's closure in §8:
+
+1. **iOS device and simulator validation** — the first iOS testing of any kind in this project's history. Specifically verify the `KeyboardAvoidingView` fix on `courier/jobs/[deliveryId].tsx`, the two "potential risk, not implemented" modal keyboard cases from §3, the signature-canvas edge-gesture-vs-iOS-back-swipe conflict, font scaling, text truncation, and modal presentation-style conventions.
+2. **TestFlight preparation** — contingent on (1) passing.
+3. **`customer-tracking` Edge Function deployment** — the public tracking feature doesn't work in a real environment until this happens, independent of any app-side fix.
+4. **CI/CD pipeline.**
+5. **Automated test suite.**
+6. **Remaining non-critical UX improvements** from the earlier production UX audit (silent SLA-fetch-error handling, courier-availability-change silent failures, facility workflow's lack of realtime/refresh parity, etc.).
+
+Code-level work on RC-1's own scope should not resume without a specific, newly-observed defect — every statically-diagnosable issue in that scope has already been found and fixed.
