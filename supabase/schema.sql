@@ -2694,6 +2694,17 @@ grant execute on function admin_cancel_delivery(uuid, text) to authenticated;
 -- version reachable.
 drop function if exists admin_assign_courier_to_delivery(uuid, uuid);
 
+-- Phase 8 regression fix (0009): SECURITY DEFINER, not INVOKER. The nested
+-- write_audit_log()/recompute_courier_availability() calls below are
+-- themselves SECURITY DEFINER with EXECUTE revoked from authenticated (see
+-- those functions above) — under INVOKER they ran as the calling
+-- `authenticated` role and failed with "permission denied" on every call.
+-- Under DEFINER they run as the function owner and succeed, without
+-- granting either helper directly to authenticated. Since DEFINER bypasses
+-- the deliveries_update/delivery_events_insert RLS admin branches that
+-- previously backstopped this function, the auth check below was tightened
+-- from `<>` to `is distinct from` (NULL-safe) — see
+-- docs/PHASE_8_REGRESSION_REPORT.md for the full analysis.
 create or replace function admin_assign_courier_to_delivery(
   p_delivery_id uuid,
   p_courier_id uuid,
@@ -2701,6 +2712,7 @@ create or replace function admin_assign_courier_to_delivery(
 )
 returns jsonb
 language plpgsql
+security definer
 set search_path = public
 as $$
 declare
@@ -2711,7 +2723,7 @@ declare
   v_is_reassignment boolean;
   v_notes text;
 begin
-  if auth_role() <> 'admin' then
+  if auth_role() is distinct from 'admin' then
     return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'delivery', null);
   end if;
 
@@ -2788,9 +2800,16 @@ grant execute on function admin_assign_courier_to_delivery(uuid, uuid, text) to 
 -- ---------------------------------------------------------------------------
 -- 13. Courier availability RPCs
 -- ---------------------------------------------------------------------------
+-- Phase 8 regression fix (0009): SECURITY DEFINER, not INVOKER — same root
+-- cause and fix as admin_assign_courier_to_delivery above. No auth hardening
+-- needed here: the target courier row is derived solely from
+-- `couriers.profile_id = auth.uid()`, with no courier-id parameter a caller
+-- could substitute another courier's id into, so this function could only
+-- ever act on the caller's own row, with or without RLS in the path.
 create or replace function courier_set_availability(p_status courier_availability_status)
 returns jsonb
 language plpgsql
+security definer
 set search_path = public
 as $$
 declare
