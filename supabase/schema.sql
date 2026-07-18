@@ -390,6 +390,57 @@ create trigger on_auth_user_created
   for each row execute function handle_new_user();
 
 -- ---------------------------------------------------------------------------
+-- Courier profile consistency (0010): a couriers row must exist whenever a
+-- profile's role is 'courier'. handle_new_user() above never creates one
+-- (it only ever inserts into profiles), and no admin UI/RPC in this project
+-- creates couriers rows either — see docs/PHASE_8_REGRESSION_REPORT.md for
+-- the full root-cause analysis. This trigger closes that gap at the only
+-- place that can't be bypassed, regardless of whether the role is set via
+-- signup metadata, a future admin workflow, or direct SQL. Starts every
+-- auto-created courier row `active = false, availability_status =
+-- 'offline'` — a role change alone is never sufficient to make a courier
+-- dispatchable; that stays a deliberate admin action
+-- (admin_set_courier_availability, Phase 8). `on conflict (profile_id) do
+-- nothing` (backed by couriers.profile_id's existing unique constraint)
+-- guarantees this never creates a duplicate and never touches an existing
+-- courier row's data.
+create or replace function ensure_courier_row_for_role()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.role = 'courier' and (tg_op = 'INSERT' or old.role is distinct from 'courier') then
+    insert into couriers (profile_id, active, availability_status)
+    values (new.id, false, 'offline')
+    on conflict (profile_id) do nothing;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists profiles_ensure_courier_row on profiles;
+
+create trigger profiles_ensure_courier_row
+  after insert or update of role on profiles
+  for each row
+  execute function ensure_courier_row_for_role();
+
+-- Backfill: any profiles.role = 'courier' row that predates this trigger
+-- and has no matching couriers row yet. No-op on a fresh install (no
+-- profiles exist at this point in the script); on an existing project,
+-- backfilled rows start inactive/offline exactly like the trigger above.
+insert into couriers (profile_id, active, availability_status)
+select p.id, false, 'offline'
+from profiles p
+left join couriers c on c.profile_id = p.id
+where p.role = 'courier'
+  and c.id is null
+on conflict (profile_id) do nothing;
+
+-- ---------------------------------------------------------------------------
 -- Row Level Security
 -- ---------------------------------------------------------------------------
 
