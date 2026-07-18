@@ -3,6 +3,7 @@ import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Tex
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, radius, spacing } from '@/theme';
 import { exceptionTypeLabel } from '@/lib/deliveryDisplay';
@@ -52,6 +53,7 @@ interface ExceptionReportModalProps {
 }
 
 export function ExceptionReportModal({ visible, deliveryId, onClose, onReported }: ExceptionReportModalProps) {
+  const insets = useSafeAreaInsets();
   const [exceptionType, setExceptionType] = useState<ExceptionType | null>(null);
   const [notes, setNotes] = useState('');
   const [photoUri, setPhotoUri] = useState<string | null>(null);
@@ -169,13 +171,13 @@ export function ExceptionReportModal({ visible, deliveryId, onClose, onReported 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={handleClose}>
       <View style={styles.backdrop}>
-        <View style={styles.sheet}>
+        <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.xl }]}>
           <View style={styles.header}>
             <AppText variant="title">Report Exception</AppText>
             <Ionicons name="close" size={22} color={colors.textSecondary} onPress={handleClose} />
           </View>
 
-          <ScrollView showsVerticalScrollIndicator={false}>
+          <ScrollView style={styles.body} showsVerticalScrollIndicator={false}>
             {error ? <AppText style={styles.errorText}>{error}</AppText> : null}
 
             <AppText variant="label" style={styles.fieldLabel}>
@@ -260,6 +262,14 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: spacing.lg,
+  },
+  // flex: 1 is the fix: within sheet's maxHeight:'85%'-capped column layout,
+  // this makes the ScrollView claim the remaining space after the header
+  // above it, so its content becomes properly bounded and internally
+  // scrollable instead of trying to grow to its own full content height
+  // (which can exceed the sheet's cap and render clipped/unreachable).
+  body: {
+    flex: 1,
   },
   fieldLabel: {
     marginTop: spacing.md,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppCard, AppScreen, AppText, Banner, ScreenHeader, SimpleBarChart, SimpleDualBarChart } from '@/components';
 import { useAuth } from '@/hooks/useAuth';
@@ -49,6 +50,7 @@ function formatTime(iso: string) {
 
 export default function AdminDashboard() {
   const { signOut } = useAuth();
+  const insets = useSafeAreaInsets();
   const [stats, setStats] = useState<AdminDashboardStats>(EMPTY_STATS);
   const [recentActivity, setRecentActivity] = useState<RecentActivityEvent[]>([]);
   const [kpis, setKpis] = useState<OperationsKpis | null>(null);
@@ -143,8 +145,9 @@ export default function AdminDashboard() {
         <ActivityIndicator color={colors.maroon} style={styles.loading} />
       ) : (
         <ScrollView
+          style={styles.scroll}
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + spacing.md }]}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={load} tintColor={colors.maroon} />
           }
@@ -334,8 +337,11 @@ const styles = StyleSheet.create({
   loading: {
     marginTop: spacing['2xl'],
   },
+  scroll: {
+    flex: 1,
+  },
   scrollContent: {
-    paddingBottom: spacing['3xl'],
+    // paddingBottom is set inline above (insets.bottom + spacing.md).
   },
   noticeCard: {
     marginTop: spacing.xl,

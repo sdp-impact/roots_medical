@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import {
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
 import { useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   AppButton,
@@ -109,6 +120,7 @@ function formatDateTime(iso: string) {
 
 export default function CourierJobDetailScreen() {
   const { deliveryId } = useLocalSearchParams<{ deliveryId: string }>();
+  const insets = useSafeAreaInsets();
 
   const [delivery, setDelivery] = useState<CourierDelivery | null>(null);
   const [loading, setLoading] = useState(true);
@@ -442,11 +454,24 @@ export default function CourierJobDetailScreen() {
         autoDismissMs={null}
       />
 
-      <ScrollView
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.scrollContent}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={load} tintColor={colors.maroon} />}
+      {/* KeyboardAvoidingView here is deliberate, not default-everywhere: the
+          recipient-name/notes TextInputs below sit directly above the
+          "Verify & Mark Delivered" button that completes the delivery — a
+          strongly demonstrable case, not a speculative one. iOS has no
+          OS-level input-resize behavior (unlike Android's
+          windowSoftInputMode="adjustResize"), so only iOS needs the
+          "padding" behavior here; Android is left alone to avoid double-
+          adjusting a screen the OS already resizes. */}
+      <KeyboardAvoidingView
+        style={styles.keyboardAvoiding}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
+        <ScrollView
+          style={styles.scroll}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + spacing.md }]}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={load} tintColor={colors.maroon} />}
+        >
         <View style={styles.badgeRow}>
           <Pill
             label={deliveryUrgencyLabel[delivery.urgency]}
@@ -629,7 +654,8 @@ export default function CourierJobDetailScreen() {
             }}
           />
         ) : null}
-      </ScrollView>
+        </ScrollView>
+      </KeyboardAvoidingView>
 
       {action ? (
         <ConfirmModal
@@ -682,8 +708,14 @@ const styles = StyleSheet.create({
   loading: {
     marginTop: spacing['2xl'],
   },
+  keyboardAvoiding: {
+    flex: 1,
+  },
+  scroll: {
+    flex: 1,
+  },
   scrollContent: {
-    paddingBottom: spacing['3xl'],
+    // paddingBottom is set inline above (insets.bottom + spacing.md).
   },
   badgeRow: {
     flexDirection: 'row',

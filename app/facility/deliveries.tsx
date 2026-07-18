@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, TextInput } from 'react-native';
+import { ActivityIndicator, FlatList, RefreshControl, StyleSheet, TextInput } from 'react-native';
 import { router } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppCard, AppScreen, AppText, DeliverySummaryRow, ScreenHeader } from '@/components';
 import { useAuth } from '@/hooks/useAuth';
@@ -24,6 +25,7 @@ function matchesSearch(delivery: Delivery, query: string): boolean {
 
 export default function FacilityDeliveriesScreen() {
   const { profile } = useAuth();
+  const insets = useSafeAreaInsets();
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -104,21 +106,19 @@ export default function FacilityDeliveriesScreen() {
           <AppText variant="bodyMuted">Try a different search term.</AppText>
         </AppCard>
       ) : (
-        <ScrollView
-          contentContainerStyle={styles.list}
+        <FlatList
+          style={styles.listContainer}
+          data={visibleDeliveries}
+          keyExtractor={(delivery) => delivery.id}
+          contentContainerStyle={[styles.list, { paddingBottom: insets.bottom + spacing.md }]}
           showsVerticalScrollIndicator={false}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={() => load(true)} tintColor={colors.maroon} />
           }
-        >
-          {visibleDeliveries.map((delivery) => (
-            <DeliverySummaryRow
-              key={delivery.id}
-              delivery={delivery}
-              onPress={() => router.push(`/facility/delivery/${delivery.id}`)}
-            />
-          ))}
-        </ScrollView>
+          renderItem={({ item: delivery }) => (
+            <DeliverySummaryRow delivery={delivery} onPress={() => router.push(`/facility/delivery/${delivery.id}`)} />
+          )}
+        />
       )}
     </AppScreen>
   );
@@ -139,9 +139,12 @@ const styles = StyleSheet.create({
   loading: {
     marginTop: spacing['2xl'],
   },
+  listContainer: {
+    flex: 1,
+  },
   list: {
     gap: spacing.md,
-    paddingBottom: spacing['3xl'],
+    // paddingBottom is set inline above (insets.bottom + spacing.md).
   },
   errorText: {
     color: colors.danger,

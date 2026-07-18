@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Image, Linking, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, radius, spacing } from '@/theme';
 import { supabase } from '@/lib/supabase';
@@ -128,6 +129,7 @@ function ProofViewerModal({
   meta: string | null;
   onClose: () => void;
 }) {
+  const insets = useSafeAreaInsets();
   const [url, setUrl] = useState<string | null>(null);
 
   useEffect(() => {
@@ -144,7 +146,7 @@ function ProofViewerModal({
 
   return (
     <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
-      <View style={styles.viewerBackdrop}>
+      <View style={[styles.viewerBackdrop, { paddingBottom: insets.bottom + spacing.xl }]}>
         <View style={styles.viewerHeader}>
           <AppText variant="subtitle">{label}</AppText>
           <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel="Close full-size view" hitSlop={12}>

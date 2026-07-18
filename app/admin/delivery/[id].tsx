@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   AppButton,
@@ -126,6 +127,7 @@ function resolveErrorMessage(code: AdminResolveExceptionErrorCode): string {
 
 export default function AdminDeliveryDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const insets = useSafeAreaInsets();
 
   const [delivery, setDelivery] = useState<DeliveryWithRelations | null>(null);
   const [events, setEvents] = useState<DeliveryEvent[]>([]);
@@ -349,8 +351,9 @@ export default function AdminDeliveryDetailScreen() {
       />
 
       <ScrollView
+        style={styles.scroll}
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + spacing.md }]}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={load} tintColor={colors.maroon} />}
       >
         <View style={styles.badgeRow}>
@@ -496,7 +499,7 @@ export default function AdminDeliveryDetailScreen() {
         onRequestClose={() => setPickerVisible(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: insets.bottom + spacing.xl }]}>
             <View style={styles.modalHeader}>
               <AppText variant="title">Select Courier</AppText>
               <Ionicons
@@ -531,7 +534,7 @@ export default function AdminDeliveryDetailScreen() {
             ) : couriers.length === 0 ? (
               <AppText variant="bodyMuted">No active couriers available.</AppText>
             ) : (
-              <ScrollView style={styles.courierList} showsVerticalScrollIndicator={false}>
+              <ScrollView style={styles.courierListScroll} showsVerticalScrollIndicator={false}>
                 {couriers.map((courier) => (
                   <Pressable
                     key={courier.id}
@@ -572,7 +575,7 @@ export default function AdminDeliveryDetailScreen() {
         onRequestClose={() => setCancelModalVisible(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: insets.bottom + spacing.xl }]}>
             <View style={styles.modalHeader}>
               <AppText variant="title">Cancel Delivery</AppText>
               <Ionicons
@@ -626,8 +629,11 @@ const styles = StyleSheet.create({
   loading: {
     marginTop: spacing['2xl'],
   },
+  scroll: {
+    flex: 1,
+  },
   scrollContent: {
-    paddingBottom: spacing['3xl'],
+    // paddingBottom is set inline above (insets.bottom + spacing.md).
   },
   badgeRow: {
     flexDirection: 'row',
@@ -678,8 +684,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: spacing.lg,
   },
-  courierList: {
-    gap: spacing.sm,
+  courierListScroll: {
+    // flex: 1 is the fix: within modalSheet's maxHeight-capped column layout,
+    // this makes the list claim the remaining space after the header/error/
+    // reason-input siblings above it, so it actually becomes a bounded,
+    // internally-scrolling region instead of trying to size to all of its
+    // own content (which could exceed the sheet's cap and render
+    // unscrollably clipped). Per-row spacing already comes from
+    // courierRow's own marginBottom below — `gap` here was never applied to
+    // a ScrollView's children via its outer `style` prop in the first
+    // place, so removing it changes nothing visually.
+    flex: 1,
   },
   courierRow: {
     flexDirection: 'row',

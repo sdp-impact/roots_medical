@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, ActivityIndicator, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams } from 'expo-router';
 import Head from 'expo-router/head';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppButton, AppCard, AppScreen, AppText, Pill, PillTone } from '@/components';
 import {
@@ -86,6 +87,7 @@ function formatDateTime(iso: string) {
 
 export default function CustomerTrackingScreen() {
   const { token } = useLocalSearchParams<{ token: string }>();
+  const insets = useSafeAreaInsets();
 
   const [tracking, setTracking] = useState<CustomerDeliveryTracking | null>(null);
   const [loading, setLoading] = useState(true);
@@ -253,8 +255,9 @@ export default function CustomerTrackingScreen() {
         </AppCard>
       ) : tracking ? (
         <ScrollView
+          style={styles.scroll}
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + spacing.md }]}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={handleManualRefresh} tintColor={colors.maroon} />
           }
@@ -356,8 +359,12 @@ const styles = StyleSheet.create({
   retryButton: {
     marginTop: spacing.sm,
   },
+  scroll: {
+    flex: 1,
+  },
   scrollContent: {
-    paddingBottom: spacing['3xl'],
+    // paddingBottom is set inline above (insets.bottom + spacing.md), not
+    // hard-coded here — see useSafeAreaInsets() usage.
   },
   section: {
     marginBottom: spacing.lg,

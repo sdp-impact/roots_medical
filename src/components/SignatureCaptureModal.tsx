@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { Modal, PanResponder, StyleSheet, View } from 'react-native';
 import Svg, { Path, Rect } from 'react-native-svg';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, radius, spacing } from '@/theme';
 import { SignatureQualityMetrics } from '@/lib/courierQueries';
@@ -28,6 +29,7 @@ const CANVAS_HEIGHT = 220;
 // chosen over a WebView-based signature library, which doesn't reliably
 // support Expo's web target.
 export function SignatureCaptureModal({ visible, onCancel, onSave, saving, error }: SignatureCaptureModalProps) {
+  const insets = useSafeAreaInsets();
   const svgRef = useRef<Svg>(null);
   const [paths, setPaths] = useState<string[]>([]);
   const [currentPath, setCurrentPath] = useState('');
@@ -89,7 +91,7 @@ export function SignatureCaptureModal({ visible, onCancel, onSave, saving, error
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={handleCancel}>
       <View style={styles.backdrop}>
-        <View style={styles.sheet}>
+        <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.xl }]}>
           <AppText variant="title" accessibilityRole="header">
             Recipient signature
           </AppText>

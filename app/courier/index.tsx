@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppButton, AppCard, AppScreen, AppText, Banner, BannerData, Pill, ScreenHeader } from '@/components';
 import { useConnectionWarning } from '@/hooks/useConnectionWarning';
@@ -108,6 +109,7 @@ function JobRow({
 }
 
 export default function CourierJobsScreen() {
+  const insets = useSafeAreaInsets();
   const [deliveries, setDeliveries] = useState<CourierDelivery[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -243,8 +245,9 @@ export default function CourierJobsScreen() {
         </AppCard>
       ) : (
         <ScrollView
+          style={styles.scroll}
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + spacing.md }]}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={load} tintColor={colors.maroon} />
           }
@@ -303,8 +306,11 @@ const styles = StyleSheet.create({
   loading: {
     marginTop: spacing['2xl'],
   },
+  scroll: {
+    flex: 1,
+  },
   scrollContent: {
-    paddingBottom: spacing['3xl'],
+    // paddingBottom is set inline above (insets.bottom + spacing.md).
   },
   section: {
     marginBottom: spacing.xl,
