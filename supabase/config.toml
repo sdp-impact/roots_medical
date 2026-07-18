@@ -1,0 +1,18 @@
+# Supabase CLI project configuration.
+#
+# This project has, until Phase 7.1, been managed entirely through the
+# Supabase Dashboard's SQL Editor (see supabase/schema.sql and
+# supabase/migrations/) rather than the Supabase CLI. This file exists
+# solely to configure the one Edge Function introduced in Phase 7.1 — it is
+# not required for, and does not change, how the SQL migrations/schema are
+# applied.
+#
+# See docs/ARCHITECTURE.md and docs/SECURITY_GUIDE.md for the
+# customer-tracking Edge Function deployment guide.
+
+[functions.customer-tracking]
+# The public tracking page has no session — verify_jwt must be false so an
+# anonymous visitor can call this function at all. Authorization is
+# entirely inside the function + customer_get_delivery_tracking_internal(),
+# via the opaque tracking token, not via a Supabase-issued JWT.
+verify_jwt = false

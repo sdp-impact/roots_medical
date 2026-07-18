@@ -1,5 +1,5 @@
 import { supabase } from './supabase';
-import { DeliveryItemType, DeliveryStatus, DeliveryUrgency } from '@/types/db';
+import { CourierAvailabilityStatus, DeliveryItemType, DeliveryStatus, DeliveryUrgency, ExceptionType } from '@/types/db';
 
 // Mirrors the jsonb shape returned by courier_sign_out_precheck() in
 // supabase/schema.sql. `accountActive` mirrors `couriers.active` — whether
@@ -865,4 +865,226 @@ export async function removeProofPhoto(deliveryId: string, proofId: string): Pro
     errorCode: null,
     error: 'Received an unexpected response shape from courier_remove_proof_photo.',
   };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8: Exception reporting
+// ---------------------------------------------------------------------------
+
+export type ExceptionPhotoUploadErrorCode =
+  | 'NOT_A_COURIER'
+  | 'DELIVERY_NOT_FOUND'
+  | 'DELIVERY_LOCKED'
+  | 'INVALID_FILE_TYPE'
+  | 'FILE_TOO_LARGE';
+
+const KNOWN_EXCEPTION_PHOTO_UPLOAD_ERROR_CODES: ExceptionPhotoUploadErrorCode[] = [
+  'NOT_A_COURIER',
+  'DELIVERY_NOT_FOUND',
+  'DELIVERY_LOCKED',
+  'INVALID_FILE_TYPE',
+  'FILE_TOO_LARGE',
+];
+
+function isKnownExceptionPhotoUploadErrorCode(value: unknown): value is ExceptionPhotoUploadErrorCode {
+  return typeof value === 'string' && (KNOWN_EXCEPTION_PHOTO_UPLOAD_ERROR_CODES as string[]).includes(value);
+}
+
+export interface CreateExceptionPhotoUploadResult {
+  storagePath: string | null;
+  errorCode: ExceptionPhotoUploadErrorCode | null;
+  error: string | null;
+}
+
+// Authorizes a storage path in the delivery-exception-photos bucket before
+// the client uploads to it. Unlike createProofUpload(), this is valid at
+// ANY active delivery stage, not only en_route_to_dropoff — see
+// courier_create_exception_photo_upload() in supabase/schema.sql.
+export async function createExceptionPhotoUpload(
+  deliveryId: string,
+  mimeType: string,
+  fileSizeBytes: number
+): Promise<CreateExceptionPhotoUploadResult> {
+  const { data, error } = await supabase.rpc('courier_create_exception_photo_upload', {
+    p_delivery_id: deliveryId,
+    p_mime_type: mimeType,
+    p_file_size_bytes: fileSizeBytes,
+  });
+
+  if (error) {
+    return { storagePath: null, errorCode: null, error: error.message };
+  }
+
+  if (!data || typeof data !== 'object') {
+    return {
+      storagePath: null,
+      errorCode: null,
+      error: 'Received an unexpected response shape from courier_create_exception_photo_upload.',
+    };
+  }
+
+  const record = data as Record<string, unknown>;
+
+  if (record.success === true && typeof record.storagePath === 'string') {
+    return { storagePath: record.storagePath, errorCode: null, error: null };
+  }
+
+  if (record.success === false && isKnownExceptionPhotoUploadErrorCode(record.errorCode)) {
+    return { storagePath: null, errorCode: record.errorCode, error: null };
+  }
+
+  return {
+    storagePath: null,
+    errorCode: null,
+    error: 'Received an unexpected response shape from courier_create_exception_photo_upload.',
+  };
+}
+
+export type ReportExceptionErrorCode =
+  | 'NOT_A_COURIER'
+  | 'DELIVERY_NOT_FOUND'
+  | 'DELIVERY_LOCKED'
+  | 'ALREADY_EXCEPTION'
+  | 'NOTES_REQUIRED'
+  | 'NOTES_TOO_SHORT'
+  | 'PROOF_PATH_MISMATCH'
+  | 'UPLOAD_NOT_FOUND';
+
+const KNOWN_REPORT_EXCEPTION_ERROR_CODES: ReportExceptionErrorCode[] = [
+  'NOT_A_COURIER',
+  'DELIVERY_NOT_FOUND',
+  'DELIVERY_LOCKED',
+  'ALREADY_EXCEPTION',
+  'NOTES_REQUIRED',
+  'NOTES_TOO_SHORT',
+  'PROOF_PATH_MISMATCH',
+  'UPLOAD_NOT_FOUND',
+];
+
+function isKnownReportExceptionErrorCode(value: unknown): value is ReportExceptionErrorCode {
+  return typeof value === 'string' && (KNOWN_REPORT_EXCEPTION_ERROR_CODES as string[]).includes(value);
+}
+
+export interface ReportExceptionResult {
+  exceptionId: string | null;
+  errorCode: ReportExceptionErrorCode | null;
+  error: string | null;
+}
+
+// Calls courier_report_exception() — the sole path for a courier to flag a
+// delivery as blocked. Sets the delivery's status to 'exception' server-side
+// (couriers have no direct UPDATE grant on deliveries) and snapshots the
+// delivery's prior status so admin_resolve_exception() can resume it
+// correctly later. `photo` is optional — mirrors the brief's "optional
+// photo" requirement; when provided, its storage path must already have
+// been authorized by createExceptionPhotoUpload() and actually uploaded.
+export async function reportException(
+  deliveryId: string,
+  exceptionType: ExceptionType,
+  notes: string,
+  photo?: { storagePath: string; mimeType: string; fileSizeBytes: number }
+): Promise<ReportExceptionResult> {
+  const { data, error } = await supabase.rpc('courier_report_exception', {
+    p_delivery_id: deliveryId,
+    p_exception_type: exceptionType,
+    p_notes: notes,
+    p_photo_storage_path: photo?.storagePath ?? null,
+    p_photo_mime_type: photo?.mimeType ?? null,
+    p_photo_file_size_bytes: photo?.fileSizeBytes ?? null,
+  });
+
+  if (error) {
+    return { exceptionId: null, errorCode: null, error: error.message };
+  }
+
+  if (!data || typeof data !== 'object') {
+    return { exceptionId: null, errorCode: null, error: 'Received an unexpected response shape from courier_report_exception.' };
+  }
+
+  const record = data as Record<string, unknown>;
+
+  if (record.success === true && typeof record.exceptionId === 'string') {
+    return { exceptionId: record.exceptionId, errorCode: null, error: null };
+  }
+
+  if (record.success === false && isKnownReportExceptionErrorCode(record.errorCode)) {
+    return { exceptionId: null, errorCode: record.errorCode, error: null };
+  }
+
+  return { exceptionId: null, errorCode: null, error: 'Received an unexpected response shape from courier_report_exception.' };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8: Courier availability
+// ---------------------------------------------------------------------------
+
+export type SetAvailabilityErrorCode = 'NOT_A_COURIER' | 'INVALID_STATUS' | 'ALREADY_BUSY';
+
+const KNOWN_SET_AVAILABILITY_ERROR_CODES: SetAvailabilityErrorCode[] = [
+  'NOT_A_COURIER',
+  'INVALID_STATUS',
+  'ALREADY_BUSY',
+];
+
+function isKnownSetAvailabilityErrorCode(value: unknown): value is SetAvailabilityErrorCode {
+  return typeof value === 'string' && (KNOWN_SET_AVAILABILITY_ERROR_CODES as string[]).includes(value);
+}
+
+export interface SetAvailabilityResult {
+  status: CourierAvailabilityStatus | null;
+  errorCode: SetAvailabilityErrorCode | null;
+  error: string | null;
+}
+
+// Calls courier_set_availability() — self-service, restricted server-side
+// to 'available'/'break' only ("Back Available" / "Break" per the brief).
+// 'busy' is computed automatically from active deliveries
+// (recompute_courier_availability(), see supabase/schema.sql) and 'offline'
+// is an admin-only dispatch concept this phase (admin_set_courier_availability,
+// in adminQueries.ts) — neither is reachable through this function.
+export async function courierSetAvailability(status: 'available' | 'break'): Promise<SetAvailabilityResult> {
+  const { data, error } = await supabase.rpc('courier_set_availability', { p_status: status });
+
+  if (error) {
+    return { status: null, errorCode: null, error: error.message };
+  }
+
+  if (!data || typeof data !== 'object') {
+    return { status: null, errorCode: null, error: 'Received an unexpected response shape from courier_set_availability.' };
+  }
+
+  const record = data as Record<string, unknown>;
+
+  if (record.success === true && typeof record.status === 'string') {
+    return { status: record.status as CourierAvailabilityStatus, errorCode: null, error: null };
+  }
+
+  if (record.success === false && isKnownSetAvailabilityErrorCode(record.errorCode)) {
+    return { status: null, errorCode: record.errorCode, error: null };
+  }
+
+  return { status: null, errorCode: null, error: 'Received an unexpected response shape from courier_set_availability.' };
+}
+
+// Direct PostgREST read — "couriers_select" RLS already permits a courier
+// to read their own row. Used to seed the availability toggle's initial
+// state on the Profile screen.
+export async function fetchOwnAvailability(): Promise<{ status: CourierAvailabilityStatus | null; error: string | null }> {
+  const { data: userData } = await supabase.auth.getUser();
+  const userId = userData.user?.id;
+  if (!userId) {
+    return { status: null, error: 'Not signed in.' };
+  }
+
+  const { data, error } = await supabase
+    .from('couriers')
+    .select('availability_status')
+    .eq('profile_id', userId)
+    .single();
+
+  if (error) {
+    return { status: null, error: error.message };
+  }
+
+  return { status: (data?.availability_status as CourierAvailabilityStatus | undefined) ?? null, error: null };
 }

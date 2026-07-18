@@ -10,6 +10,7 @@ import {
   AppText,
   Banner,
   ConfirmModal,
+  ExceptionReportModal,
   Pill,
   ProofChecklist,
   PhotoCaptureCard,
@@ -134,6 +135,8 @@ export default function CourierJobDetailScreen() {
   const [verifyModalVisible, setVerifyModalVisible] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
+
+  const [exceptionModalVisible, setExceptionModalVisible] = useState(false);
 
   const { showConnectionWarning, handleConnectionStateChange } = useConnectionWarning();
 
@@ -453,6 +456,15 @@ export default function CourierJobDetailScreen() {
           <AppText variant="caption">{deliveryItemTypeLabel[delivery.itemType]}</AppText>
         </View>
 
+        {delivery.status !== 'delivered' && delivery.status !== 'cancelled' && delivery.status !== 'exception' ? (
+          <AppButton
+            label="Report Exception"
+            variant="outline"
+            style={styles.exceptionButton}
+            onPress={() => setExceptionModalVisible(true)}
+          />
+        ) : null}
+
         <AppCard variant="panel" style={styles.section}>
           <AppText variant="label">PICKUP</AppText>
           <AppText variant="body">{delivery.pickupName}</AppText>
@@ -652,6 +664,16 @@ export default function CourierJobDetailScreen() {
         onSecondary={verifying ? undefined : () => setVerifyModalVisible(false)}
         error={verifyError}
       />
+
+      <ExceptionReportModal
+        visible={exceptionModalVisible}
+        deliveryId={delivery.id}
+        onClose={() => setExceptionModalVisible(false)}
+        onReported={() => {
+          setExceptionModalVisible(false);
+          load();
+        }}
+      />
     </AppScreen>
   );
 }
@@ -668,6 +690,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.md,
     marginBottom: spacing.xl,
+  },
+  exceptionButton: {
+    borderColor: colors.danger,
+    marginBottom: spacing.lg,
   },
   section: {
     marginBottom: spacing.lg,

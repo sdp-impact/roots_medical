@@ -26,6 +26,25 @@ export type ProofFileType = 'photo' | 'signature' | 'document' | 'scan';
 
 export type InvoiceStatus = 'draft' | 'sent' | 'paid' | 'overdue' | 'void';
 
+// Phase 8.
+export type ExceptionType =
+  | 'recipient_unavailable'
+  | 'incorrect_address'
+  | 'facility_closed'
+  | 'access_denied'
+  | 'vehicle_issue'
+  | 'package_damaged'
+  | 'weather_delay'
+  | 'traffic_delay'
+  | 'customer_refusal'
+  | 'other';
+
+// Phase 8. Separate from Courier.active (account-enabled, Phase 4) — this is
+// dispatch-facing status. 'busy' is computed server-side, never set directly.
+export type CourierAvailabilityStatus = 'available' | 'busy' | 'offline' | 'break';
+
+export type SlaStatus = 'green' | 'yellow' | 'red';
+
 export interface Profile {
   id: string;
   email: string;
@@ -62,6 +81,8 @@ export interface Courier {
   current_lat: number | null;
   current_lng: number | null;
   last_location_at: string | null;
+  // Phase 8. Dispatch-facing status, independent of `active`.
+  availability_status: CourierAvailabilityStatus;
   created_at: string;
   updated_at: string;
 }
@@ -105,6 +126,11 @@ export interface Delivery {
   delivery_notes: string | null;
   proof_verified_at: string | null;
   proof_verified_by: string | null;
+
+  // Cancellation (Phase 8).
+  cancellation_reason: string | null;
+  cancelled_by: string | null;
+  cancelled_at: string | null;
 
   created_at: string;
   updated_at: string;
@@ -155,7 +181,41 @@ export interface ExceptionRecord {
   description: string;
   resolved: boolean;
   resolved_at: string | null;
+  // Phase 8.
+  exception_type: ExceptionType;
+  photo_storage_path: string | null;
+  delivery_status_at_time: DeliveryStatus | null;
+  // GPS placeholder — reserved for a future location phase, never populated
+  // by any current UI.
+  latitude: number | null;
+  longitude: number | null;
   created_at: string;
+}
+
+// Phase 8. General-purpose admin audit trail — distinct from DeliveryEvent
+// (delivery-specific chain-of-custody, visible to any party on the delivery).
+export interface AuditLogEntry {
+  id: string;
+  occurred_at: string;
+  actor_profile_id: string | null;
+  actor_role: ProfileRole | null;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  old_value: Record<string, unknown> | null;
+  new_value: Record<string, unknown> | null;
+}
+
+// Phase 8.
+export interface SlaRule {
+  id: string;
+  urgency: DeliveryUrgency;
+  assignment_minutes: number;
+  pickup_minutes: number;
+  transit_minutes: number;
+  delivery_minutes: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Invoice {
@@ -169,4 +229,21 @@ export interface Invoice {
   due_date: string;
   created_at: string;
   updated_at: string;
+}
+
+// Customer tracking (Phase 7). The raw token is never persisted — only its
+// SHA-256 hash — so this row shape never includes it. See
+// docs/SECURITY_GUIDE.md.
+export interface DeliveryTrackingLink {
+  id: string;
+  delivery_id: string;
+  token_hash: string;
+  revoked: boolean;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  expires_at: string;
+  created_by: string | null;
+  created_at: string;
+  last_accessed_at: string | null;
+  access_count: number;
 }

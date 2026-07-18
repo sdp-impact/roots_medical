@@ -1,6 +1,6 @@
 # Business Rules — Roots Medical Courier
 
-**Version:** 1.2 (Phase 6.1 hardens the Phase 6 proof-of-delivery rules, below — the underlying business rule is unchanged)
+**Version:** 1.5 (Phase 8 adds operations/administration rules, below)
 
 ## Delivery status lifecycle
 
@@ -23,7 +23,7 @@ Rejected, with a stable machine-readable code, never a parsed error string:
 - `DELIVERY_LOCKED` — delivery is already `delivered` or `cancelled`.
 - `INVALID_TRANSITION` — requested transition isn't the single legal next step from the current status (covers skipped, reversed, and sideways moves, and now also covers any attempt to reach `delivered` through this function).
 
-A courier cannot cancel a delivery or report an exception in the current implementation (see `ROADMAP.md`) — those remain admin/facility-only actions today.
+**As of Phase 8, a courier CAN report an exception** (`courier_report_exception`) at any active delivery stage — this sets `status = 'exception'`, which is not part of the forward chain above and can only be entered this way or exited via `admin_resolve_exception`/`admin_cancel_delivery`. A courier still cannot cancel a delivery — that remains admin-only (`admin_cancel_delivery`, Phase 8).
 
 ## Proof of delivery (Phase 6)
 
@@ -60,7 +60,51 @@ The product spec's "Courier confirmation" checklist item is UI-level state (a ch
 
 ### Admin-driven transitions
 
-Admin can assign or reassign a courier at any point before `delivered`/`cancelled` (`admin_assign_courier_to_delivery`, `DELIVERY_LOCKED` rejects otherwise). Assigning to a `requested` delivery bumps its status to `assigned`; reassigning an already-in-progress delivery preserves its current status and only changes `assigned_courier_id`.
+Admin can assign or reassign a courier at any point before `delivered`/`cancelled` (`admin_assign_courier_to_delivery`, `DELIVERY_LOCKED` rejects otherwise). Assigning to a `requested` delivery bumps its status to `assigned`; reassigning an already-in-progress delivery preserves its current status and only changes `assigned_courier_id`. **As of Phase 8**, this call accepts an optional reason (required by neither the UI nor the RPC — recorded when supplied, on both `delivery_events` and `audit_log`) and recomputes availability for both the outgoing and incoming courier.
+
+## Exception reporting and resolution (Phase 8)
+
+- A courier reports an exception (`courier_report_exception`) from any active, non-terminal delivery stage — not only at drop-off. This sets `deliveries.status = 'exception'` and snapshots the delivery's prior status (`exceptions.delivery_status_at_time`) so it can be resumed correctly later.
+- `exception_type` is a structured enum (`recipient_unavailable`, `incorrect_address`, `facility_closed`, `access_denied`, `vehicle_issue`, `package_damaged`, `weather_delay`, `traffic_delay`, `customer_refusal`, `other`). Notes are always required; `other` additionally requires ≥10 characters, so a courier can't select "Other" and leave dispatch guessing.
+- A photo attachment is optional. When supplied, it's re-validated server-side the same way a proof photo is (path prefix must match the delivery, object must actually exist in Storage).
+- A delivery already in `exception` cannot be reported into exception again (`ALREADY_EXCEPTION`) — resolve the existing one first.
+- Only an admin can resolve an exception (`admin_resolve_exception`), and only by moving the delivery to one of the four in-flight courier statuses (`assigned`/`en_route_to_pickup`/`picked_up`/`en_route_to_dropoff`) — never directly to `delivered` (that still requires the full proof-of-delivery flow) and never back to `requested`. The admin UI defaults the resume target to the exception's own `delivery_status_at_time` snapshot.
+- Reporting or resolving an exception recomputes the courier's availability (see below) — an exception doesn't change whether a courier counts as "busy," since the delivery is still theirs and still unresolved.
+
+## Delivery cancellation (Phase 8)
+
+- **Admin-only.** No facility or courier role can cancel a delivery.
+- Blocked once a delivery is already `delivered` or `cancelled` (`DELIVERY_LOCKED`) — cancellation is terminal, and there is no RPC to un-cancel or resume a cancelled delivery.
+- A cancellation reason is **required**, not optional (`REASON_REQUIRED` if blank) — unlike a reassignment reason, which is optional context.
+- Cancelling recomputes the assigned courier's availability (frees them if this was their only active delivery) and writes both a `delivery_events` row and an `audit_log` row.
+
+## Courier availability (Phase 8)
+
+A courier has two independent status concepts, and they must not be confused in UI copy:
+
+1. **`couriers.active`** (Phase 4) — whether the courier's account is enabled at all. Set by admin only, unrelated to Phase 8.
+2. **`couriers.availability_status`** (Phase 8) — dispatch-facing status: `available`, `busy`, `offline`, or `break`.
+
+Rules for `availability_status`:
+
+- **`busy` is always computed, never set directly by any role.** `recompute_courier_availability()` runs after every RPC that changes a courier's active-delivery count (assign/reassign, report/resolve exception, cancel) and sets `busy` if the courier has ≥1 delivery in an active in-flight status (`assigned`/`en_route_to_pickup`/`picked_up`/`en_route_to_dropoff`/`exception`), or clears it back to `available` if not. Neither `courier_set_availability` nor `admin_set_courier_availability` accepts `busy` as a target that then "sticks" independent of reality — the next recompute would just correct it.
+- **A courier can self-service between `available` and `break` only** (`courier_set_availability`). Requesting `available` while the courier has an active delivery is rejected (`ALREADY_BUSY`) — you cannot manually override the computed `busy` state.
+- **Only an admin can set `offline`, or override any courier to any state** (`admin_set_courier_availability`). This phase has no courier-initiated "go offline" / "clock out" flow — a courier who wants to stop receiving jobs sets `break`, or contacts dispatch. `offline` is the default for newly created courier accounts.
+- Every availability change is written to `audit_log` (`courier_availability_changed`), with the old and new value when changed by an admin.
+
+## SLA monitoring (Phase 8)
+
+- Per-`delivery_urgency` thresholds live in `sla_rules` (seeded defaults — standard: 360min delivery / priority: 180min / stat: 60min — editable only via direct SQL Editor access this phase, no admin RPC yet).
+- `admin_get_sla_overview()` evaluates every currently-active (non-terminal) delivery's elapsed time since `created_at` against its urgency tier's `delivery_minutes` threshold: **green** if under 80% of the threshold, **yellow** ("Approaching SLA") from 80% up to the threshold, **red** ("SLA Exceeded") once past it.
+- This is a monitoring/display feature only this phase — no automatic escalation, reassignment, or notification fires when a delivery goes yellow/red. The schema and RPC are structured to make a future notification phase (see `ROADMAP.md`) straightforward to add on top.
+
+## Audit log coverage (Phase 8)
+
+`audit_log` is a general-purpose administrative trail, broader in scope than `delivery_events` (which stays delivery-specific and visible to any party on that delivery, unchanged). Coverage is scoped honestly:
+
+- **Recorded:** every Phase 8 RPC's effect (exception reported/resolved, delivery cancelled, delivery assigned/reassigned, courier availability changed, user login).
+- **Not recorded:** Phase 1–7.1 RPCs are not retroactively instrumented — this is a new capability introduced in Phase 8, not a rewrite of prior phases (see the "Do not redesign completed phases" constraint this phase operated under). Nothing that happened before this phase shipped appears in `audit_log`.
+- **Not recorded (no code path exists to change it):** role changes — there is no UI anywhere in the app to change a `profiles.role`, so there is nothing to audit yet. The table schema doesn't need to change if that's added later; only a new call site would.
 
 ## "Active" vs. "completed" — the one rule three places depend on
 
@@ -80,6 +124,32 @@ A courier cannot sign out while `activeDeliveries > 0` (per the rule above). Thi
 
 Every assignment and every status transition writes exactly one `delivery_events` row, atomically with the state change (same RPC call = same Postgres transaction). This is the audit trail: `event_type`, `status`, `actor_profile_id`, `notes`, `created_at`. Reassignment is recorded distinctly from a fresh assignment (`courier_reassigned` vs. `courier_assigned`) so the audit trail shows *why* an assignment changed, not just that it did.
 
+## Customer tracking access (Phase 7)
+
+**Access model decision:** this schema has no customer/contact identity table and no customer role — `dropoff_contact_name`/`dropoff_contact_phone` on `deliveries` are plain text fields, not linked to any `auth.users` row. Building authenticated customer accounts would mean inventing a new identity system with no existing product requirement behind it. Per the Phase 7 brief's own instruction not to fake a dashboard when accounts aren't supported, this phase implements **secure tracking-link access only**. Authenticated customer accounts remain a documented future option — see `ROADMAP.md`.
+
+- A tracking link is a 256-bit random token (`delivery_tracking_links.token_hash` stores only its SHA-256 hash — the raw token is never persisted and is returned to the issuing admin/facility user exactly once, at creation/regeneration time).
+- At most one **active** link per delivery at a time (`delivery_tracking_links_one_active_per_delivery` partial unique index). Regenerating atomically revokes the previous link and issues a new one in the same call.
+- Links expire 30 days after issuance (`expires_at`, set server-side at creation — not configurable this phase) and can be revoked at any time by an admin or facility user (own facility's deliveries only).
+- Once a link is revoked or expired, `customer_get_delivery_tracking()` returns a structured rejection and no delivery data — permanently; there is no "unrevoke."
+- Creating a *new* link for a delivery that already has an active one is rejected (`ACTIVE_LINK_EXISTS`) rather than silently handing back the existing link's info — the existing raw token cannot be recovered, so the caller must explicitly regenerate (which invalidates the old link) if they need a working link again.
+- The customer-facing RPC never distinguishes "no such token" from "malformed token" (both `INVALID_TOKEN`) — a guesser learns nothing about whether any token near their guess is real. It does distinguish `REVOKED`/`EXPIRED` once a token hash-matches a real row, which leaks nothing further: reaching that branch already requires possessing a real, previously-valid, cryptographically unguessable token.
+- **Customer-visible fields are a fixed, curated projection** — reference (derived from the tracking link's own id, not the delivery's), status, city/state-level pickup/dropoff summary (no street address), scheduled/delivered timestamps, courier **first name only**, a filtered timeline (internal-only event types like `courier_reassigned`, `delivery_photo_uploaded`, `tracking_link_created` are dropped), a `proofAvailable` boolean, and — only once `delivered` — the recipient confirmation name. See `SECURITY_GUIDE.md` for the full exclusion list.
+- **No customer-visible proof photos or signature this phase.** The brief allows defaulting to a minimal proof indicator when introducing a new visibility-policy field isn't yet justified by a real product requirement — that's the choice made here: `proofAvailable` is a boolean only, never a signed URL. A future phase could add an explicit `customer_proof_visible` policy field if/when photo visibility is actually wanted.
+- No Postgres Changes realtime for the tracking screen — the anon role has no RLS-permitted visibility of `deliveries`/`delivery_events` at all (by design), so a Postgres Changes subscription as anon would silently receive nothing. The tracking screen instead polls the same curated RPC on a timer while open. See `ARCHITECTURE.md`.
+
+## Customer tracking abuse protection (Phase 7.1)
+
+Phase 7's `customer_get_delivery_tracking(text)` RPC is now **revoked from `anon` and `authenticated` entirely** — it is left installed for reference but unreachable by any client. The public tracking page (`app/track/[token].tsx`) instead calls a new Edge Function, `customer-tracking`, which is the sole entry point from here on. See `ARCHITECTURE.md` for the full gateway design.
+
+- **Rate limiting is dimensioned across IP, failure pattern, and token** — not just a flat request cap. An IP fingerprint (never the raw IP — see below) is limited to 20 requests/5min and 100/hour; repeated *failed* (invalid/revoked/expired) attempts from one fingerprint escalate through a 2s → 4s → 8s cooldown and then a temporary lockout; a single token is separately capped at 30 requests/5min regardless of which IP(s) are polling it. All thresholds live in one place, `customer_tracking_rate_limit_config()`, documented as initial operational defaults subject to tuning.
+- **Lockouts are temporary and escalate with repeat offenses**, not permanent: 5 minutes the first time in 24 hours, 15 minutes the second, 1 hour for the third and beyond. There is no permanent block of any kind — see `PRD.md`'s non-goals.
+- **Rate-limit evaluation is atomic per IP fingerprint.** `customer_get_delivery_tracking_internal()` takes a Postgres advisory lock keyed on the fingerprint before reading any counters, so two concurrent requests from the same fingerprint cannot both read "9 attempts" and both slip past a limit of 10 — the second waits for the first's logged attempt to commit.
+- **A normal visitor's default 20-second polling never trips any limit** — 20s polling is 15 requests/5min, comfortably under every threshold above. This was a deliberate constraint on the threshold values, not a coincidence.
+- **The IP fingerprint is never the raw IP address.** It's an HMAC-SHA256 of the (normalized) IP, keyed by a secret (`TRACKING_IP_HMAC_SECRET`) that exists only in the Edge Function's runtime environment and is never sent to, or stored in, Postgres. An unsalted/unkeyed hash was deliberately rejected — IPv4's address space (2^32) is small enough to be reversible by brute force without a secret key.
+- **The customer-facing rejection for an invalid/revoked/expired token is uniform in HTTP status and response shape** (404, same JSON envelope) across all three — a prober measuring status/size/timing learns nothing about which of the three applies to a token they don't already possess. The specific `errorCode` value returned is still one of `INVALID_TOKEN`/`REVOKED`/`EXPIRED`, since distinguishing them is meaningful and safe *once the caller already holds a real, previously-valid, cryptographically unguessable token* — reaching that branch at all is not something an anonymous guesser can do. This reconciles Phase 7's original UX reasoning (distinct, helpful copy for a legitimate visitor) with Phase 7.1's anti-enumeration requirement.
+- **Rate-limited requests never reveal which limit was hit.** A 429 always returns the same generic `RATE_LIMITED` code and a `Retry-After` value — whether the underlying cause was the IP volume limit, the failed-attempt cooldown, a full lockout, or the per-token limit is recorded precisely in the database log (for admin visibility) but never in the HTTP response.
+
 ## Data visibility (who can see what)
 
 - **Facility user** — their own facility's deliveries only (`facility_id = auth_facility_id()`).
@@ -87,3 +157,5 @@ Every assignment and every status transition writes exactly one `delivery_events
 - **Admin** — everything, unconditionally.
 
 This is enforced by RLS on every table, not by UI route-hiding — a courier changing a delivery ID in the URL, or calling an RPC directly, gets the same "not available" result the UI would have shown them. `storage.objects` RLS (Phase 6, `delivery-proofs` bucket) mirrors this exact three-way rule — see `ARCHITECTURE.md`.
+
+- **Anonymous/customer (Phase 7)** — zero table access, always. The only reachable path is `customer_get_delivery_tracking()`, a single `SECURITY DEFINER` RPC parameterized by an opaque token, never a delivery ID or facility/courier identity. No RLS policy on `deliveries`, `delivery_events`, `proof_files`, or `delivery_tracking_links` grants the `anon` role anything.

@@ -66,3 +66,49 @@ export async function getSignedProofUrl(
 
   return { url: data?.signedUrl ?? null, error: error?.message ?? null };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 8: exception photos
+// ---------------------------------------------------------------------------
+//
+// A separate private bucket from PROOF_BUCKET — an exception photo has a
+// different lifecycle/visibility purpose than proof-of-delivery evidence,
+// even though the upload/signed-URL mechanics are identical. See
+// "delivery-exception-photos" in supabase/schema.sql.
+export const EXCEPTION_PHOTO_BUCKET = 'delivery-exception-photos';
+
+export async function uploadExceptionPhoto(
+  storagePath: string,
+  data: Blob | ArrayBuffer,
+  contentType: string
+): Promise<{ error: string | null }> {
+  const { error } = await supabase.storage.from(EXCEPTION_PHOTO_BUCKET).upload(storagePath, data, {
+    contentType,
+    upsert: false,
+  });
+
+  return { error: error?.message ?? null };
+}
+
+export async function getSignedExceptionPhotoUrl(
+  storagePath: string,
+  expiresInSeconds: number = SIGNED_URL_EXPIRY_SECONDS
+): Promise<{ url: string | null; error: string | null }> {
+  const cached = signedUrlCache.get(`exception:${storagePath}`);
+  if (cached && cached.expiresAtMs - SIGNED_URL_REFRESH_MARGIN_SECONDS * 1000 > Date.now()) {
+    return { url: cached.url, error: null };
+  }
+
+  const { data, error } = await supabase.storage
+    .from(EXCEPTION_PHOTO_BUCKET)
+    .createSignedUrl(storagePath, expiresInSeconds);
+
+  if (data?.signedUrl) {
+    signedUrlCache.set(`exception:${storagePath}`, {
+      url: data.signedUrl,
+      expiresAtMs: Date.now() + expiresInSeconds * 1000,
+    });
+  }
+
+  return { url: data?.signedUrl ?? null, error: error?.message ?? null };
+}

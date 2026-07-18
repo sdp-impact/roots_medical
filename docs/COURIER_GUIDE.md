@@ -1,6 +1,6 @@
 # Courier User Guide — Roots Medical Courier
 
-**Version:** 1.1 (Phase 6.1 updates the proof-of-delivery section, below)
+**Version:** 1.2 (Phase 8 adds exception reporting and availability, below)
 
 ## Signing in
 
@@ -26,6 +26,16 @@ Tap a delivery to open its detail screen. Depending on its current stage, you'll
 
 Each action shows a confirmation modal before it takes effect. There's no way to undo a step from the app — if you tap the wrong thing, contact dispatch.
 
+## Reporting a problem
+
+If something's blocking a delivery — the recipient isn't there, the address is wrong, the facility is closed, you can't get access, a vehicle problem, weather or traffic, the customer refused it, or anything else — tap **Report Exception** near the top of the delivery detail screen (available at any active stage, not just at drop-off).
+
+Pick the type that best fits, describe what happened (required — if you pick "Other," give at least a couple sentences so dispatch has something to go on), and optionally attach a photo. Submitting moves the delivery to **Exception** status — dispatch can see it immediately and will resolve it (putting it back in motion, or cancelling it) from their side. You can't report a second exception on a delivery that already has one open.
+
+## Setting your availability
+
+Your **Profile** screen has an **Availability** section showing your current status: Available, Busy, Offline, or On Break. **Busy applies automatically** whenever you have an active delivery — you don't set it yourself, and you can't switch to Available while a delivery is in progress. When you're not on an active delivery, tap **Set Available** or **Go on Break** to switch between the two. Only dispatch can set you Offline.
+
 ## Completing a delivery (proof of delivery)
 
 Once a delivery is **En Route to Drop-off**, the detail screen shows a **Proof of Delivery** section instead of a simple button. You cannot mark a delivery delivered without all three of:
@@ -50,7 +60,8 @@ Tap the profile icon (top right of Jobs) to open your **Profile**. It shows your
 
 ## Things you can't do (by design)
 
-- Cancel a delivery, or report a problem with one — contact dispatch instead; there's no in-app path for this yet.
+- Cancel a delivery — only dispatch can do that; report an exception instead if something's blocking it.
 - Sign in as a different role or see another courier's jobs.
 - Skip a stage (e.g. go straight from "assigned" to "picked up") — the app and the server both only allow the next step in order.
 - Mark a delivery delivered without photo + signature + confirmation, even if you're in a hurry.
+- Set yourself Offline, or Available while you have an active delivery — only dispatch can set you Offline; Busy clears on its own once your active delivery ends.

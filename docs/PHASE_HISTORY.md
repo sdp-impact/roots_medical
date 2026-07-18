@@ -1,6 +1,6 @@
 # Phase History — Roots Medical Courier
 
-**Version:** 1.2 (Phase 6.1 added below; Phases 1–4 reconstructed retroactively from their implementation and prior delivery reports).
+**Version:** 1.5 (Phase 8 added below; Phases 1–4 reconstructed retroactively from their implementation and prior delivery reports).
 
 ## Phase 1 — Foundation
 
@@ -53,7 +53,7 @@ Two sub-phases, delivered incrementally:
 
 See the Phase 6 delivery report (conversation record) for full verification results, files changed, security controls, and known limitations.
 
-## Phase 6.1 — Proof of Delivery Production Hardening (current)
+## Phase 6.1 — Proof of Delivery Production Hardening
 
 **This phase is not a new feature and does not change the Phase 6 business rule** (photo + signature + confirmation, server-verified) — it hardens the existing proof-of-delivery implementation for production use.
 
@@ -70,3 +70,56 @@ See the Phase 6 delivery report (conversation record) for full verification resu
 - New migration: `supabase/migrations/0005_proof_hardening.sql`. New dependency: `expo-crypto` (client-side SHA-256 for `image_hash`).
 
 See the Phase 6.1 delivery report (conversation record) for full verification results, files changed, and remaining limitations.
+
+## Phase 7 — Customer Experience, Live Tracking, and Delivery Visibility
+
+**This phase is not the complete application** — it adds a secure, read-only customer-facing tracking experience on top of the existing delivery/courier/proof infrastructure from Phases 1–6.1.
+
+- **Access model decision:** this schema has no customer identity table or customer role, so — per the Phase 7 brief's own instruction not to fake a dashboard when accounts aren't supported — this phase implements **secure tracking-link access only**, not authenticated customer accounts. See `BUSINESS_RULES.md`.
+- New table `delivery_tracking_links`: one row per issued link, storing only a SHA-256 hash of a 256-bit random token (never the raw token), `revoked`/`revoked_at`/`revoked_by`, a fixed 30-day `expires_at`, and access telemetry (`last_accessed_at`, `access_count`). At most one active link per delivery (partial unique index) — regenerating atomically revokes the old one and issues a new one.
+- Four new RPCs: `create_delivery_tracking_link`/`revoke_delivery_tracking_link`/`regenerate_delivery_tracking_link` (admin/facility, `SECURITY INVOKER`, relying on new RLS policies) and `customer_get_delivery_tracking` (**the only `anon`-granted RPC in the project**, `SECURITY DEFINER`, parameterized solely by the opaque token).
+- `customer_get_delivery_tracking` returns a curated, fixed-shape projection — reference (derived from the link's own id, never the delivery's UUID), status, city/state-only pickup/dropoff summary, scheduled/delivered timestamps, courier **first name only**, a customer-safe-filtered timeline, a `proofAvailable` boolean (no photo/signature URLs — deliberately deferred, see below), and a recipient confirmation name (only once delivered).
+- New public route `app/track/[token].tsx`, registered outside every `Stack.Protected` guard in `app/_layout.tsx` — the only route in the app reachable with no session at all. Sets `noindex`/`no-referrer` meta via `expo-router/head`.
+- New component `TrackingLinkManager` (`src/components/`), added to both the admin and facility delivery-detail screens: create/revoke/regenerate with confirmation modals, status display, and a one-time-reveal-and-copy flow for the raw token (via `expo-linking`'s `createURL()` + `expo-clipboard`) — the token is never recoverable after that screen visit ends.
+- **No customer-visible proof photos or signature this phase** — the brief's own fallback for when a full visibility-policy field isn't yet justified by a real product requirement. `proofAvailable` is a boolean only; a future phase could add an explicit visibility-policy field if photo visibility is actually wanted.
+- **No Postgres Changes realtime for the tracking screen** — a deliberate, documented decision, not an oversight: the `anon` role has no RLS-permitted visibility of `deliveries`/`delivery_events` (by design, and broadening that was explicitly out of scope), so a Postgres Changes subscription as `anon` would silently receive nothing. The screen instead polls the same curated RPC every 20 seconds while focused, with pull-to-refresh as the manual fallback. See `ARCHITECTURE.md` for the two alternatives considered and rejected (broadening RLS; Realtime Broadcast Authorization, deferred to `ROADMAP.md`).
+- New dependencies: `expo-clipboard` (copy-to-clipboard for the tracking link).
+- New documentation: `docs/CUSTOMER_GUIDE.md`.
+
+See the Phase 7 delivery report (conversation record) for full verification results, files changed, security controls, and known limitations.
+
+## Phase 7.1 — Customer Tracking Abuse Protection and Rate-Limit Hardening
+
+**This phase is not a new feature and does not change any Phase 7 customer-visible field, privacy rule, token format, expiry, or revocation behavior.** It hardens the one public entry point Phase 7 introduced.
+
+- **The Phase 7 public RPC (`customer_get_delivery_tracking`) is revoked from `anon` and `authenticated` entirely.** There is now no anon-reachable database object of any kind in this project — the public tracking page reaches the database exclusively through a new Edge Function.
+- **First Edge Function in the project: `supabase/functions/customer-tracking`** (Deno). Validates the request, derives an HMAC-SHA256 IP fingerprint (never the raw IP — the secret and the IP both stay inside the function, never touching Postgres), and calls a new `service_role`-only database function. Also the first `supabase/config.toml` and first use of `service_role` anywhere in this project.
+- **New database function `customer_get_delivery_tracking_internal`** — the sole remaining path to a tracking lookup. Takes a Postgres advisory lock on the IP fingerprint to serialize concurrent requests (closing a check-then-act race), applies a rate-limit gate (lockout → escalating cooldown → IP volume → token volume, all thresholds centralized in `customer_tracking_rate_limit_config()`) before ever attempting the lookup, and logs every outcome — allowed or blocked.
+- **New table `customer_tracking_access_attempts`** — RLS enabled with **zero policies**, for any role including admin. Stores an HMAC IP fingerprint (never a raw IP) and a token hash (never a raw token), never recipient names/addresses/medical information. The strictest-locked-down table in the schema.
+- **Escalating, always-temporary response to abuse:** 2s/4s/8s cooldowns for repeated failures, then a 5min/15min/1hr-tiered temporary lockout (by repeat-offense count in 24h) — never unbounded, never permanent. A default 20-second poll never trips any of these limits; that was a deliberate constraint on the threshold values.
+- **Uniform rejection shape for invalid/revoked/expired tokens** (same HTTP status, same JSON envelope) to prevent a prober from learning anything from response structure/timing — while preserving Phase 7's distinct, helpful copy for a caller who already holds a real token (see `BUSINESS_RULES.md` for how these two goals are reconciled).
+- **Client changes:** `customerTrackingQueries.ts` now calls the Edge Function via plain `fetch()` (not `supabase-js`'s RPC helper) so the `Retry-After` header is directly readable. `app/track/[token].tsx`'s polling is no longer a fixed `setInterval` — it's adaptive (resets on success, honors `Retry-After` exactly on a 429, exponential-backs-off on unexpected failures, stops entirely on a terminal invalid/revoked/expired outcome, and pauses while the tab is hidden or the screen unfocused).
+- **New restricted admin visibility:** `admin_get_tracking_abuse_summary()` — aggregate counts only (never raw rows, IP fingerprints, or tokens).
+- **Retention function added, not scheduled:** `cleanup_customer_tracking_access_attempts()` exists but isn't wired to `pg_cron` — availability can't be assumed; see `ARCHITECTURE.md` for how to schedule it manually if available.
+- New dependency: none (no new npm packages — the Edge Function uses Deno's built-ins and `npm:@supabase/supabase-js@2` via a Deno-native import specifier, not a project `package.json` dependency).
+
+See the Phase 7.1 delivery report (conversation record) for full verification results, files changed, security controls, and known limitations — including that the Edge Function itself was code-traced only, never deployed or executed against a live Supabase project in this session.
+
+## Phase 8 — Operations & Administration (current)
+
+**This phase is not a new application, and does not redesign or weaken anything from Phases 1–7.1** — it adds ten operational/administrative subsystems on top of the existing delivery/courier/proof/tracking infrastructure: exception reporting, delivery cancellation, delivery reassignment, courier availability, an expanded operational dashboard, search/filter/sort, CSV/PDF export, KPI reporting, an audit log, and SLA monitoring.
+
+- **Exception reporting, now live.** `exceptions` (schema-only since Phase 2) is now used: `courier_report_exception()` lets a courier flag a structured exception (type, required notes, optional photo) at any active delivery stage, setting `deliveries.status = 'exception'` and snapshotting the prior status for correct resumption. `admin_resolve_exception()` is the only way (besides cancellation) a delivery leaves that state, resuming it at one of the four in-flight courier statuses — never directly to `delivered`.
+- **Delivery cancellation, admin-only.** `admin_cancel_delivery()` requires a reason, is blocked once a delivery is `delivered`/`cancelled`, and is terminal — no RPC un-cancels a delivery. `deliveries` gained `cancellation_reason`/`cancelled_by`/`cancelled_at`.
+- **Reassignment with an optional reason.** `admin_assign_courier_to_delivery()` (Phase 5) gained a `p_reason` parameter — the Phase 5 2-argument signature was explicitly dropped first (the same overload trap fixed in Phase 6.1 for `courier_finalize_proof_upload`), not left reachable as a second, unaudited path.
+- **Courier availability.** New `couriers.availability_status` (`available`/`busy`/`offline`/`break`), deliberately separate from Phase 4's `active` (account-enabled). `busy` is always computed (`recompute_courier_availability()`, an internal helper called after every RPC that changes a courier's active-delivery count), never set directly. A courier self-services between `available`/`break` (`courier_set_availability`); only admin can set `offline` or override to any state (`admin_set_courier_availability`).
+- **Expanded operational dashboard.** `admin_get_operations_kpis()` — a single centralized reporting RPC — powers new KPI cards (cancelled/exception-rate/avg-delivery/avg-pickup-delay/on-time-rate/courier-utilization/availability-breakdown) and four charts (completion trend, deliveries by hour, exceptions by type, courier workload), built on `react-native-svg` (`SimpleBarChart`/`SimpleDualBarChart`) rather than a new charting dependency.
+- **Search/filter/sort.** Client-side over already-fetched data on both the admin deliveries list (search, status filter, date-range incl. custom range, five sort modes) and the facility deliveries list (search only, matching the brief's "admin/facility screens" scope with facility intentionally left simpler — no export/SLA/sort, which are admin-only capabilities).
+- **CSV/PDF export.** `src/lib/exportUtils.ts` — entirely client-side, operating on whatever's currently filtered/sorted on screen. Every export embeds its applied filters, generation timestamp, and exporting user. CSV: `Blob`+`<a download>` on web, `expo-file-system`+`expo-sharing` (both new dependencies... `expo-sharing` new, `expo-file-system` already present) on native. PDF: `expo-print`'s native print pipeline (new dependency) — every target platform's print dialog includes "Save as PDF," so no dedicated PDF-generation library was added.
+- **Audit log.** New `audit_log` table — general-purpose and admin-only, distinct from the delivery-specific `delivery_events`. Admin-only `SELECT` RLS (a legitimate admin-facing feature, unlike Phase 7.1's zero-policy access log); every write goes through `write_audit_log()` (`SECURITY DEFINER`, not directly callable). New `app/admin/audit-log.tsx` screen: filter, search, CSV export. Coverage starts from this phase forward — Phase 1–7.1 actions were not retroactively instrumented.
+- **SLA monitoring.** New `sla_rules` table (seeded per-urgency thresholds, admin-only `SELECT`, no editor RPC yet) and `admin_get_sla_overview()` — green/yellow/red status per active delivery, shown on the admin dashboard, deliveries list, and delivery detail screen. Monitoring/display only this phase — no automatic escalation or notification.
+- **`log_user_login()`** — a best-effort audit entry on every successful sign-in (`AuthContext.signIn`), never blocking sign-in on its own failure.
+- New Storage bucket `delivery-exception-photos`, private, RLS mirroring the same three-way visibility rule as `delivery-proofs` — kept separate since an exception photo has different lifecycle expectations than proof-of-delivery evidence.
+- New migration: `supabase/migrations/0008_operations_administration.sql`. New dependencies: `expo-print`, `expo-sharing`.
+
+See the Phase 8 delivery report (conversation record) for full verification results, files changed, and remaining limitations.

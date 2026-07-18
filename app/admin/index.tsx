@@ -3,13 +3,20 @@ import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, View } from 
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 
-import { AppCard, AppScreen, AppText, Banner, ScreenHeader } from '@/components';
+import { AppCard, AppScreen, AppText, Banner, ScreenHeader, SimpleBarChart, SimpleDualBarChart } from '@/components';
 import { useAuth } from '@/hooks/useAuth';
 import { useConnectionWarning } from '@/hooks/useConnectionWarning';
-import { AdminDashboardStats, RecentActivityEvent, fetchAdminDashboardData } from '@/lib/adminQueries';
-import { formatDeliveryEventLabel } from '@/lib/deliveryDisplay';
+import {
+  AdminDashboardStats,
+  OperationsKpis,
+  RecentActivityEvent,
+  fetchAdminDashboardData,
+  fetchOperationsKpis,
+} from '@/lib/adminQueries';
+import { exceptionTypeLabel, formatDeliveryEventLabel } from '@/lib/deliveryDisplay';
 import { subscribeToAdminDeliveries } from '@/lib/realtime';
 import { colors, spacing } from '@/theme';
+import { ExceptionType } from '@/types/db';
 
 const EMPTY_STATS: AdminDashboardStats = {
   activeCount: 0,
@@ -19,6 +26,17 @@ const EMPTY_STATS: AdminDashboardStats = {
   exceptionCount: 0,
   activeCourierCount: 0,
 };
+
+function formatHourLabel(hour: number): string {
+  const period = hour < 12 ? 'a' : 'p';
+  const twelveHour = hour % 12 === 0 ? 12 : hour % 12;
+  return `${twelveHour}${period}`;
+}
+
+function formatTrendDateLabel(dateIso: string): string {
+  const [, month, day] = dateIso.split('-');
+  return `${month}/${day}`;
+}
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleString(undefined, {
@@ -33,6 +51,7 @@ export default function AdminDashboard() {
   const { signOut } = useAuth();
   const [stats, setStats] = useState<AdminDashboardStats>(EMPTY_STATS);
   const [recentActivity, setRecentActivity] = useState<RecentActivityEvent[]>([]);
+  const [kpis, setKpis] = useState<OperationsKpis | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,13 +79,14 @@ export default function AdminDashboard() {
     }
     setError(null);
 
-    const result = await fetchAdminDashboardData();
+    const [result, kpiResult] = await Promise.all([fetchAdminDashboardData(), fetchOperationsKpis()]);
 
     isFetchingRef.current = false;
     if (!isMountedRef.current) return;
 
     setStats(result.stats);
     setRecentActivity(result.recentActivity);
+    setKpis(kpiResult.kpis);
     setError(result.error);
     setLoading(false);
     setRefreshing(false);
@@ -171,7 +191,109 @@ export default function AdminDashboard() {
             <AppText variant="title" onPress={() => router.push('/admin/couriers')}>
               Couriers →
             </AppText>
+            <AppText variant="title" onPress={() => router.push('/admin/audit-log')}>
+              Audit Log →
+            </AppText>
           </View>
+
+          {kpis ? (
+            <>
+              <AppText variant="title" style={styles.sectionTitle}>
+                Operations (Last 30 Days)
+              </AppText>
+
+              <View style={styles.statsRow}>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">CANCELLED</AppText>
+                  <AppText variant="heading">{kpis.cancelled}</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">EXCEPTION RATE</AppText>
+                  <AppText variant="heading">{kpis.exceptionPercent}%</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">AVG DELIVERY TIME</AppText>
+                  <AppText variant="heading">{Math.round(kpis.avgDeliveryMinutes)}m</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">AVG PICKUP DELAY</AppText>
+                  <AppText variant="heading">{Math.round(kpis.avgPickupDelayMinutes)}m</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">ON-TIME RATE</AppText>
+                  <AppText variant="heading">{kpis.onTimePercent}%</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">COURIER UTILIZATION</AppText>
+                  <AppText variant="heading">{kpis.courierUtilizationPercent}%</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">AVAILABLE COURIERS</AppText>
+                  <AppText variant="heading">{kpis.availableCourierCount}</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">BUSY COURIERS</AppText>
+                  <AppText variant="heading">{kpis.busyCourierCount}</AppText>
+                </AppCard>
+                <AppCard variant="slate" style={styles.statCard}>
+                  <AppText variant="caption">OFFLINE COURIERS</AppText>
+                  <AppText variant="heading">{kpis.offlineCourierCount}</AppText>
+                </AppCard>
+              </View>
+
+              <SimpleDualBarChart
+                title="Completion Trend"
+                primaryLabel="Completed"
+                secondaryLabel="Cancelled"
+                data={kpis.completionTrend.map((row) => ({
+                  label: formatTrendDateLabel(row.date),
+                  primary: row.completed,
+                  secondary: row.cancelled,
+                }))}
+              />
+
+              <SimpleBarChart
+                title="Deliveries by Hour"
+                data={kpis.deliveriesByHour.map((row) => ({ label: formatHourLabel(row.hour), value: row.count }))}
+                color={colors.info}
+              />
+
+              <SimpleBarChart
+                title="Exceptions by Type"
+                data={kpis.exceptionsByType.map((row) => ({
+                  label: exceptionTypeLabel[row.type as ExceptionType] ?? row.type,
+                  value: row.count,
+                }))}
+                color={colors.danger}
+                emptyLabel="No exceptions in this period."
+              />
+
+              <SimpleBarChart
+                title="Courier Workload"
+                data={kpis.deliveriesPerCourier.map((row) => ({ label: row.courier, value: row.count }))}
+                color={colors.maroon}
+                emptyLabel="No completed assignments in this period."
+              />
+
+              {kpis.topFacilities.length > 0 ? (
+                <View style={styles.section}>
+                  <AppText variant="title" style={styles.sectionTitle}>
+                    Top Facilities
+                  </AppText>
+                  <View style={styles.list}>
+                    {kpis.topFacilities.map((row) => (
+                      <AppCard key={row.facility} variant="panel">
+                        <View style={styles.statusRow}>
+                          <AppText variant="body">{row.facility}</AppText>
+                          <AppText variant="subtitle">{row.count}</AppText>
+                        </View>
+                      </AppCard>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+            </>
+          ) : null}
 
           <AppText variant="title" style={styles.sectionTitle}>
             Recent Activity
@@ -236,10 +358,20 @@ const styles = StyleSheet.create({
   linkRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
     marginBottom: spacing['2xl'],
   },
   sectionTitle: {
     marginBottom: spacing.md,
+  },
+  section: {
+    marginBottom: spacing.xl,
+  },
+  statusRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
   },
   list: {
     gap: spacing.md,

@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
 
-import { AppCard, AppScreen, AppText, ScreenHeader } from '@/components';
-import { CourierWithProfile, fetchAdminCouriers } from '@/lib/adminQueries';
+import { AppCard, AppScreen, AppText, Pill, ScreenHeader } from '@/components';
+import { CourierWithProfile, adminSetCourierAvailability, fetchAdminCouriers } from '@/lib/adminQueries';
+import { courierAvailabilityLabel, courierAvailabilityTone } from '@/lib/deliveryDisplay';
 import { colors, radius, spacing } from '@/theme';
+import { CourierAvailabilityStatus } from '@/types/db';
+
+const AVAILABILITY_OPTIONS: CourierAvailabilityStatus[] = ['available', 'busy', 'offline', 'break'];
 
 function formatLastLocation(iso: string | null) {
   if (!iso) return 'No location reported';
@@ -20,6 +24,7 @@ export default function AdminCouriersScreen() {
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [updatingCourierId, setUpdatingCourierId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -33,6 +38,24 @@ export default function AdminCouriersScreen() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const handleSetAvailability = async (courierId: string, status: CourierAvailabilityStatus) => {
+    if (updatingCourierId) return;
+    setUpdatingCourierId(courierId);
+
+    const result = await adminSetCourierAvailability(courierId, status);
+
+    setUpdatingCourierId(null);
+
+    if (result.status) {
+      setCouriers((prev) =>
+        prev.map((c) => (c.id === courierId ? { ...c, availability_status: result.status as CourierAvailabilityStatus } : c))
+      );
+      return;
+    }
+
+    console.warn('Failed to set courier availability:', result.error ?? result.errorCode);
+  };
 
   return (
     <AppScreen>
@@ -82,6 +105,24 @@ export default function AdminCouriersScreen() {
                 <AppText variant="caption">{counts[courier.id] ?? 0} active deliveries</AppText>
               </View>
               <AppText variant="caption">{formatLastLocation(courier.last_location_at)}</AppText>
+
+              <View style={styles.availabilityRow}>
+                {AVAILABILITY_OPTIONS.map((option) => (
+                  <Pressable
+                    key={option}
+                    onPress={() => handleSetAvailability(courier.id, option)}
+                    disabled={updatingCourierId === courier.id || courier.availability_status === option}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Set ${courier.profiles?.full_name ?? 'courier'} to ${courierAvailabilityLabel[option]}`}
+                  >
+                    <Pill
+                      label={courierAvailabilityLabel[option]}
+                      tone={courier.availability_status === option ? courierAvailabilityTone[option] : 'muted'}
+                      outlined={courier.availability_status !== option}
+                    />
+                  </Pressable>
+                ))}
+              </View>
             </AppCard>
           ))}
         </View>
@@ -115,6 +156,12 @@ const styles = StyleSheet.create({
   metaRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
+  },
+  availabilityRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+    marginTop: spacing.sm,
   },
   errorText: {
     color: colors.danger,

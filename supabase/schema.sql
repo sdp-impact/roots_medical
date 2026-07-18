@@ -278,6 +278,55 @@ create trigger invoices_set_updated_at
   before update on invoices
   for each row execute function set_updated_at();
 
+-- delivery_tracking_links (Phase 7): one row per issued customer tracking
+-- link. Stores only a SHA-256 hash of the token, never the raw token — see
+-- create_delivery_tracking_link() below for why.
+create table delivery_tracking_links (
+  id uuid primary key default gen_random_uuid(),
+  delivery_id uuid not null references deliveries (id) on delete cascade,
+  token_hash text not null unique check (token_hash ~ '^[a-f0-9]{64}$'),
+  revoked boolean not null default false,
+  revoked_at timestamptz,
+  revoked_by uuid references profiles (id) on delete set null,
+  expires_at timestamptz not null,
+  created_by uuid references profiles (id) on delete set null,
+  created_at timestamptz not null default now(),
+  last_accessed_at timestamptz,
+  access_count integer not null default 0
+);
+
+create index delivery_tracking_links_delivery_id_idx on delivery_tracking_links (delivery_id);
+create index delivery_tracking_links_token_hash_idx on delivery_tracking_links (token_hash);
+
+-- At most one active (non-revoked) link per delivery — regenerating always
+-- revokes the previous one first.
+create unique index delivery_tracking_links_one_active_per_delivery
+  on delivery_tracking_links (delivery_id)
+  where not revoked;
+
+-- customer_tracking_access_attempts (Phase 7.1): privacy-conscious abuse-
+-- protection log for the customer tracking endpoint. Never stores the raw
+-- token (only its SHA-256 hash) or the raw IP (only an HMAC fingerprint
+-- computed outside the database — see supabase/functions/customer-tracking).
+-- RLS is enabled with ZERO policies below — no role has direct access;
+-- every read/write goes through a SECURITY DEFINER function.
+create table customer_tracking_access_attempts (
+  id uuid primary key default gen_random_uuid(),
+  requested_at timestamptz not null default now(),
+  ip_fingerprint text not null,
+  token_hash text,
+  outcome text not null check (outcome in ('success', 'invalid_token', 'revoked', 'expired', 'rate_limited', 'locked')),
+  user_agent_fingerprint text,
+  response_time_ms integer
+);
+
+create index customer_tracking_access_attempts_ip_time_idx
+  on customer_tracking_access_attempts (ip_fingerprint, requested_at);
+create index customer_tracking_access_attempts_token_time_idx
+  on customer_tracking_access_attempts (token_hash, requested_at);
+create index customer_tracking_access_attempts_outcome_time_idx
+  on customer_tracking_access_attempts (outcome, requested_at);
+
 -- ---------------------------------------------------------------------------
 -- Auth helpers (security definer so RLS policies can read the caller's own
 -- profile without recursing back into the profiles policy being evaluated)
@@ -497,6 +546,50 @@ create policy "invoices_admin_insert" on invoices
 
 create policy "invoices_admin_update" on invoices
   for update using (auth_role() = 'admin');
+
+-- delivery_tracking_links (Phase 7): admin sees all; facility sees their own
+-- facility's deliveries' links. No policy grants any access to anon or to a
+-- courier — the only anon-reachable path is customer_get_delivery_tracking()
+-- below, a narrow SECURITY DEFINER function, never direct table access.
+alter table delivery_tracking_links enable row level security;
+
+create policy "delivery_tracking_links_select" on delivery_tracking_links
+  for select using (
+    exists (
+      select 1 from deliveries d
+      where d.id = delivery_tracking_links.delivery_id
+        and (auth_role() = 'admin' or d.facility_id = auth_facility_id())
+    )
+  );
+
+create policy "delivery_tracking_links_insert" on delivery_tracking_links
+  for insert with check (
+    exists (
+      select 1 from deliveries d
+      where d.id = delivery_tracking_links.delivery_id
+        and (auth_role() = 'admin' or d.facility_id = auth_facility_id())
+    )
+  );
+
+create policy "delivery_tracking_links_update" on delivery_tracking_links
+  for update using (
+    exists (
+      select 1 from deliveries d
+      where d.id = delivery_tracking_links.delivery_id
+        and (auth_role() = 'admin' or d.facility_id = auth_facility_id())
+    )
+  );
+
+-- No delete policy — links are revoked, never removed, preserving the audit trail.
+
+-- customer_tracking_access_attempts (Phase 7.1): RLS enabled, deliberately
+-- ZERO policies of any kind — no role (anon, authenticated, admin,
+-- facility, courier) has direct table access. Every access goes through a
+-- SECURITY DEFINER function (log_customer_tracking_attempt,
+-- customer_get_delivery_tracking_internal, admin_get_tracking_abuse_summary,
+-- cleanup_customer_tracking_access_attempts — see below), which bypasses
+-- RLS by running as the table owner.
+alter table customer_tracking_access_attempts enable row level security;
 
 -- ---------------------------------------------------------------------------
 -- Courier sign-out precheck
@@ -1419,6 +1512,632 @@ revoke execute on function admin_assign_courier_to_delivery(uuid, uuid) from pub
 grant execute on function admin_assign_courier_to_delivery(uuid, uuid) to authenticated;
 
 -- ---------------------------------------------------------------------------
+-- Customer tracking (Phase 7)
+-- ---------------------------------------------------------------------------
+--
+-- See docs/BUSINESS_RULES.md for the access-model rationale: this schema
+-- has no customer identity/role, so Phase 7 implements secure tracking-link
+-- access only (no authenticated customer accounts, no fake dashboard).
+
+-- create_delivery_tracking_link: SECURITY INVOKER — relies on the
+-- delivery_tracking_links_insert policy above. Fails with ACTIVE_LINK_EXISTS
+-- rather than returning an existing link's info, because the raw token of
+-- an existing link is not recoverable once issued — see
+-- regenerate_delivery_tracking_link for the "I need a working link" path.
+create or replace function create_delivery_tracking_link(p_delivery_id uuid)
+returns jsonb
+language plpgsql
+-- pgcrypto's gen_random_bytes()/digest() live in the `extensions` schema on
+-- many hosted Supabase projects, not `public` — search both so this works
+-- regardless of which one this project actually uses.
+set search_path = public, extensions
+as $$
+declare
+  v_current_status delivery_status;
+  v_token text;
+  v_token_hash text;
+  v_expires_at timestamptz;
+begin
+  select d.status
+  into v_current_status
+  from deliveries d
+  where d.id = p_delivery_id
+    and (auth_role() = 'admin' or d.facility_id = auth_facility_id());
+
+  if not found then
+    if exists (select 1 from deliveries where id = p_delivery_id) then
+      return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'token', null, 'expiresAt', null);
+    end if;
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'token', null, 'expiresAt', null);
+  end if;
+
+  if exists (select 1 from delivery_tracking_links where delivery_id = p_delivery_id and not revoked) then
+    return jsonb_build_object('success', false, 'errorCode', 'ACTIVE_LINK_EXISTS', 'token', null, 'expiresAt', null);
+  end if;
+
+  v_token := encode(gen_random_bytes(32), 'hex');
+  v_token_hash := encode(digest(v_token, 'sha256'), 'hex');
+  v_expires_at := now() + interval '30 days';
+
+  insert into delivery_tracking_links (delivery_id, token_hash, expires_at, created_by)
+  values (p_delivery_id, v_token_hash, v_expires_at, auth.uid());
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status)
+  values (p_delivery_id, auth.uid(), 'tracking_link_created', v_current_status);
+
+  return jsonb_build_object('success', true, 'errorCode', null, 'token', v_token, 'expiresAt', v_expires_at);
+end;
+$$;
+
+revoke execute on function create_delivery_tracking_link(uuid) from public;
+grant execute on function create_delivery_tracking_link(uuid) to authenticated;
+
+-- revoke_delivery_tracking_link: SECURITY INVOKER — relies on the
+-- delivery_tracking_links_update policy above.
+create or replace function revoke_delivery_tracking_link(p_delivery_id uuid)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_current_status delivery_status;
+  v_revoked_id uuid;
+begin
+  select d.status into v_current_status
+  from deliveries d
+  where d.id = p_delivery_id
+    and (auth_role() = 'admin' or d.facility_id = auth_facility_id());
+
+  if not found then
+    if exists (select 1 from deliveries where id = p_delivery_id) then
+      return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED');
+    end if;
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND');
+  end if;
+
+  update delivery_tracking_links
+  set revoked = true, revoked_at = now(), revoked_by = auth.uid()
+  where delivery_id = p_delivery_id and not revoked
+  returning id into v_revoked_id;
+
+  if v_revoked_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NO_ACTIVE_LINK');
+  end if;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status)
+  values (p_delivery_id, auth.uid(), 'tracking_link_revoked', v_current_status);
+
+  return jsonb_build_object('success', true, 'errorCode', null);
+end;
+$$;
+
+revoke execute on function revoke_delivery_tracking_link(uuid) from public;
+grant execute on function revoke_delivery_tracking_link(uuid) to authenticated;
+
+-- regenerate_delivery_tracking_link: atomically revokes any current active
+-- link and issues a new one — one RPC call, one transaction.
+create or replace function regenerate_delivery_tracking_link(p_delivery_id uuid)
+returns jsonb
+language plpgsql
+-- See the comment on create_delivery_tracking_link above re: extensions.
+set search_path = public, extensions
+as $$
+declare
+  v_current_status delivery_status;
+  v_token text;
+  v_token_hash text;
+  v_expires_at timestamptz;
+begin
+  select d.status into v_current_status
+  from deliveries d
+  where d.id = p_delivery_id
+    and (auth_role() = 'admin' or d.facility_id = auth_facility_id());
+
+  if not found then
+    if exists (select 1 from deliveries where id = p_delivery_id) then
+      return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'token', null, 'expiresAt', null);
+    end if;
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'token', null, 'expiresAt', null);
+  end if;
+
+  update delivery_tracking_links
+  set revoked = true, revoked_at = now(), revoked_by = auth.uid()
+  where delivery_id = p_delivery_id and not revoked;
+
+  v_token := encode(gen_random_bytes(32), 'hex');
+  v_token_hash := encode(digest(v_token, 'sha256'), 'hex');
+  v_expires_at := now() + interval '30 days';
+
+  insert into delivery_tracking_links (delivery_id, token_hash, expires_at, created_by)
+  values (p_delivery_id, v_token_hash, v_expires_at, auth.uid());
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status)
+  values (p_delivery_id, auth.uid(), 'tracking_link_regenerated', v_current_status);
+
+  return jsonb_build_object('success', true, 'errorCode', null, 'token', v_token, 'expiresAt', v_expires_at);
+end;
+$$;
+
+revoke execute on function regenerate_delivery_tracking_link(uuid) from public;
+grant execute on function regenerate_delivery_tracking_link(uuid) to authenticated;
+
+-- customer_get_delivery_tracking: the sole anon-reachable RPC in the
+-- project. SECURITY DEFINER — anon has (and must keep having) zero direct
+-- table access; this function is the entire public surface, parameterized
+-- only by an opaque high-entropy token, never a delivery ID, and returns a
+-- curated projection, never a raw row. See docs/SECURITY_GUIDE.md for the
+-- full list of fields deliberately excluded.
+create or replace function customer_get_delivery_tracking(p_token text)
+returns jsonb
+language plpgsql
+security definer
+-- See the comment on create_delivery_tracking_link above re: extensions.
+set search_path = public, extensions
+as $$
+declare
+  v_token_hash text;
+  v_link delivery_tracking_links%rowtype;
+  v_delivery deliveries%rowtype;
+  v_courier_first_name text;
+  v_proof_available boolean;
+  v_reference text;
+  v_timeline jsonb;
+begin
+  if p_token is null or length(p_token) < 32 or length(p_token) > 128 then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_TOKEN', 'tracking', null);
+  end if;
+
+  v_token_hash := encode(digest(p_token, 'sha256'), 'hex');
+
+  select * into v_link from delivery_tracking_links where token_hash = v_token_hash;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_TOKEN', 'tracking', null);
+  end if;
+
+  if v_link.revoked then
+    return jsonb_build_object('success', false, 'errorCode', 'REVOKED', 'tracking', null);
+  end if;
+
+  if v_link.expires_at < now() then
+    return jsonb_build_object('success', false, 'errorCode', 'EXPIRED', 'tracking', null);
+  end if;
+
+  update delivery_tracking_links
+  set last_accessed_at = now(), access_count = access_count + 1
+  where id = v_link.id;
+
+  select * into v_delivery from deliveries where id = v_link.delivery_id;
+
+  select p.full_name into v_courier_first_name
+  from couriers c
+  join profiles p on p.id = c.profile_id
+  where c.id = v_delivery.assigned_courier_id;
+
+  if v_courier_first_name is not null then
+    v_courier_first_name := split_part(v_courier_first_name, ' ', 1);
+  end if;
+
+  select exists (select 1 from proof_files where delivery_id = v_delivery.id) into v_proof_available;
+
+  v_reference := upper(left(v_link.id::text, 8));
+
+  select coalesce(jsonb_agg(
+    jsonb_build_object('type', e.event_type, 'occurredAt', e.created_at)
+    order by e.created_at asc
+  ), '[]'::jsonb)
+  into v_timeline
+  from delivery_events e
+  where e.delivery_id = v_delivery.id
+    and e.event_type in (
+      'delivery_requested', 'assigned', 'courier_assigned', 'en_route_to_pickup',
+      'picked_up', 'en_route_to_dropoff', 'delivered', 'exception_reported', 'cancelled'
+    );
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'tracking', jsonb_build_object(
+      'deliveryReference', v_reference,
+      'status', v_delivery.status,
+      'pickupSummary', v_delivery.pickup_city || ', ' || v_delivery.pickup_state,
+      'dropoffSummary', v_delivery.dropoff_city || ', ' || v_delivery.dropoff_state,
+      'scheduledAt', v_delivery.requested_pickup_at,
+      'estimatedArrivalAt', null,
+      'deliveredAt', v_delivery.delivered_at,
+      'courierDisplayName', v_courier_first_name,
+      'timeline', v_timeline,
+      'proofAvailable', v_proof_available,
+      'recipientConfirmationName', case when v_delivery.status = 'delivered' then v_delivery.recipient_name else null end
+    )
+  );
+end;
+$$;
+
+-- Phase 7.1: this function is superseded by
+-- customer_get_delivery_tracking_internal() below, reachable only through
+-- the customer-tracking Edge Function (service_role). Left installed for
+-- reference, granted to nobody.
+revoke execute on function customer_get_delivery_tracking(text) from public;
+
+-- ---------------------------------------------------------------------------
+-- Rate-limit configuration (Phase 7.1) — centralized, documented, single source
+-- ---------------------------------------------------------------------------
+--
+-- These are initial operational defaults, not tuned against real traffic.
+-- Revisit after observing real usage patterns. A normal visitor polling one
+-- delivery every 20 seconds (Phase 7's default) makes ~15 requests per 5
+-- minutes — comfortably under every limit below.
+
+create or replace function customer_tracking_rate_limit_config()
+returns jsonb
+language sql
+immutable
+as $$
+  select jsonb_build_object(
+    -- Per-IP request volume.
+    'ipWindow5MinLimit', 20,
+    'ipWindow1HourLimit', 100,
+    -- Per-IP failed (invalid/revoked/expired) attempts — escalating cooldown.
+    -- Reaching the Nth failed attempt within 10 minutes (N = 5, 6, 7)
+    -- imposes a 2s / 4s / 8s cooldown before the gate will even attempt a
+    -- lookup for that IP again. Reaching 7 failed attempts within the same
+    -- 10-minute window, OR 10 within a 30-minute window, triggers a full
+    -- temporary lockout instead of a cooldown.
+    'ipFailedCooldownWindowMinutes', 10,
+    'ipFailedCooldownStartAt', 4,
+    'ipFailedLockoutWithinWindowAt', 7,
+    'ipFailedLockoutWindowMinutes', 30,
+    'ipFailedLockoutWindowAt', 10,
+    -- Lockout duration escalates with repeat offenses (counted by prior
+    -- 'locked' outcomes for this IP fingerprint in the last 24 hours).
+    'lockoutTier1Seconds', 300,
+    'lockoutTier2Seconds', 900,
+    'lockoutTier3Seconds', 3600,
+    -- Generic volume-limit retry hint (not an escalating cooldown, just a
+    -- flat "slow down" window).
+    'volumeLimitRetrySeconds', 60,
+    -- Per-token request volume — bounds how hard a leaked valid token can
+    -- be polled, independent of which IP(s) are doing the polling.
+    'tokenWindow5MinLimit', 30
+  );
+$$;
+
+-- ---------------------------------------------------------------------------
+-- log_customer_tracking_attempt (Phase 7.1) — the only insert path for the log table
+-- ---------------------------------------------------------------------------
+
+create or replace function log_customer_tracking_attempt(
+  p_ip_fingerprint text,
+  p_token_hash text,
+  p_outcome text,
+  p_user_agent_fingerprint text,
+  p_response_time_ms integer
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into customer_tracking_access_attempts (
+    ip_fingerprint, token_hash, outcome, user_agent_fingerprint, response_time_ms
+  ) values (
+    p_ip_fingerprint, p_token_hash, p_outcome, p_user_agent_fingerprint, p_response_time_ms
+  );
+end;
+$$;
+
+revoke execute on function log_customer_tracking_attempt(text, text, text, text, integer) from public;
+revoke execute on function log_customer_tracking_attempt(text, text, text, text, integer) from anon;
+revoke execute on function log_customer_tracking_attempt(text, text, text, text, integer) from authenticated;
+grant execute on function log_customer_tracking_attempt(text, text, text, text, integer) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- customer_get_delivery_tracking_internal (Phase 7.1) — rate-limited lookup gateway
+-- ---------------------------------------------------------------------------
+--
+-- SECURITY DEFINER, callable only by service_role (see grants below) — i.e.
+-- only from inside the customer-tracking Edge Function, never directly from
+-- a browser/app. Accepts the RAW token (the Edge Function has already
+-- validated its format) plus a pre-computed IP fingerprint and optional
+-- user-agent fingerprint — never a raw IP address.
+--
+-- Concurrency: pg_advisory_xact_lock serializes concurrent requests sharing
+-- the same ip_fingerprint for the duration of this transaction, so two
+-- simultaneous requests from the same fingerprint cannot both read "9
+-- attempts" and both proceed past a limit of 10 — the second waits for the
+-- first's transaction (and its logged attempt) to commit before it reads
+-- the count itself.
+create or replace function customer_get_delivery_tracking_internal(
+  p_token text,
+  p_ip_fingerprint text,
+  p_user_agent_fingerprint text default null
+)
+returns jsonb
+language plpgsql
+security definer
+-- pgcrypto's digest() lives in the `extensions` schema on many hosted
+-- Supabase projects, not `public` — search both so this works regardless
+-- of which one this project actually uses.
+set search_path = public, extensions
+as $$
+declare
+  v_config jsonb := customer_tracking_rate_limit_config();
+  v_start_time timestamptz := clock_timestamp();
+  v_token_hash text;
+  v_ip_5min_count integer;
+  v_ip_1hour_count integer;
+  v_ip_failed_recent_count integer;
+  v_ip_failed_lockout_window_count integer;
+  v_recent_lock_count integer;
+  v_token_5min_count integer;
+  v_retry_after integer;
+  v_link delivery_tracking_links%rowtype;
+  v_delivery deliveries%rowtype;
+  v_courier_first_name text;
+  v_proof_available boolean;
+  v_reference text;
+  v_timeline jsonb;
+begin
+  if p_ip_fingerprint is null or length(p_ip_fingerprint) = 0 then
+    -- Should be unreachable — the Edge Function always computes one — but
+    -- fail closed rather than proceed with an ungoverned request.
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_TOKEN', 'tracking', null, 'retryAfterSeconds', null);
+  end if;
+
+  -- Serialize concurrent requests for this IP fingerprint for the rest of
+  -- this transaction.
+  perform pg_advisory_xact_lock(hashtextextended(p_ip_fingerprint, 0));
+
+  if p_token is null or length(p_token) < 32 or length(p_token) > 128 then
+    perform log_customer_tracking_attempt(p_ip_fingerprint, null, 'invalid_token', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_TOKEN', 'tracking', null, 'retryAfterSeconds', null);
+  end if;
+
+  v_token_hash := encode(digest(p_token, 'sha256'), 'hex');
+
+  -- ---- Rate-limit gate (checked before any lookup happens) ----
+
+  select count(*) into v_ip_failed_lockout_window_count
+  from customer_tracking_access_attempts
+  where ip_fingerprint = p_ip_fingerprint
+    and requested_at > now() - make_interval(mins => (v_config->>'ipFailedLockoutWindowMinutes')::int)
+    and outcome in ('invalid_token', 'revoked', 'expired');
+
+  select count(*) into v_ip_failed_recent_count
+  from customer_tracking_access_attempts
+  where ip_fingerprint = p_ip_fingerprint
+    and requested_at > now() - make_interval(mins => (v_config->>'ipFailedCooldownWindowMinutes')::int)
+    and outcome in ('invalid_token', 'revoked', 'expired');
+
+  if v_ip_failed_lockout_window_count >= (v_config->>'ipFailedLockoutWindowAt')::int
+    or v_ip_failed_recent_count >= (v_config->>'ipFailedLockoutWithinWindowAt')::int
+  then
+    select count(*) into v_recent_lock_count
+    from customer_tracking_access_attempts
+    where ip_fingerprint = p_ip_fingerprint
+      and requested_at > now() - interval '24 hours'
+      and outcome = 'locked';
+
+    v_retry_after := case
+      when v_recent_lock_count >= 2 then (v_config->>'lockoutTier3Seconds')::int
+      when v_recent_lock_count = 1 then (v_config->>'lockoutTier2Seconds')::int
+      else (v_config->>'lockoutTier1Seconds')::int
+    end;
+
+    perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'locked', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object('success', false, 'errorCode', 'LOCKED', 'tracking', null, 'retryAfterSeconds', v_retry_after);
+  end if;
+
+  if v_ip_failed_recent_count >= (v_config->>'ipFailedCooldownStartAt')::int then
+    -- 4 prior failures -> this is the 5th -> 2s; 5 prior -> 6th -> 4s; 6 prior -> 7th -> 8s.
+    v_retry_after := power(
+      2,
+      least(v_ip_failed_recent_count - (v_config->>'ipFailedCooldownStartAt')::int + 1, 3)
+    )::int;
+    perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'rate_limited', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object('success', false, 'errorCode', 'RATE_LIMITED', 'tracking', null, 'retryAfterSeconds', v_retry_after);
+  end if;
+
+  select count(*) into v_ip_5min_count
+  from customer_tracking_access_attempts
+  where ip_fingerprint = p_ip_fingerprint and requested_at > now() - interval '5 minutes';
+
+  select count(*) into v_ip_1hour_count
+  from customer_tracking_access_attempts
+  where ip_fingerprint = p_ip_fingerprint and requested_at > now() - interval '1 hour';
+
+  if v_ip_5min_count >= (v_config->>'ipWindow5MinLimit')::int or v_ip_1hour_count >= (v_config->>'ipWindow1HourLimit')::int then
+    perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'rate_limited', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object(
+      'success', false, 'errorCode', 'RATE_LIMITED', 'tracking', null,
+      'retryAfterSeconds', (v_config->>'volumeLimitRetrySeconds')::int
+    );
+  end if;
+
+  select count(*) into v_token_5min_count
+  from customer_tracking_access_attempts
+  where token_hash = v_token_hash and requested_at > now() - interval '5 minutes';
+
+  if v_token_5min_count >= (v_config->>'tokenWindow5MinLimit')::int then
+    perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'rate_limited', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object(
+      'success', false, 'errorCode', 'RATE_LIMITED', 'tracking', null,
+      'retryAfterSeconds', (v_config->>'volumeLimitRetrySeconds')::int
+    );
+  end if;
+
+  -- ---- Gate passed: perform the actual lookup (same logic as the
+  -- superseded customer_get_delivery_tracking, moved here) ----
+
+  select * into v_link from delivery_tracking_links where token_hash = v_token_hash;
+
+  if not found then
+    perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'invalid_token', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_TOKEN', 'tracking', null, 'retryAfterSeconds', null);
+  end if;
+
+  if v_link.revoked then
+    perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'revoked', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object('success', false, 'errorCode', 'REVOKED', 'tracking', null, 'retryAfterSeconds', null);
+  end if;
+
+  if v_link.expires_at < now() then
+    perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'expired', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+    return jsonb_build_object('success', false, 'errorCode', 'EXPIRED', 'tracking', null, 'retryAfterSeconds', null);
+  end if;
+
+  update delivery_tracking_links
+  set last_accessed_at = now(), access_count = access_count + 1
+  where id = v_link.id;
+
+  select * into v_delivery from deliveries where id = v_link.delivery_id;
+
+  select p.full_name into v_courier_first_name
+  from couriers c
+  join profiles p on p.id = c.profile_id
+  where c.id = v_delivery.assigned_courier_id;
+
+  if v_courier_first_name is not null then
+    v_courier_first_name := split_part(v_courier_first_name, ' ', 1);
+  end if;
+
+  select exists (select 1 from proof_files where delivery_id = v_delivery.id) into v_proof_available;
+
+  v_reference := upper(left(v_link.id::text, 8));
+
+  select coalesce(jsonb_agg(
+    jsonb_build_object('type', e.event_type, 'occurredAt', e.created_at)
+    order by e.created_at asc
+  ), '[]'::jsonb)
+  into v_timeline
+  from delivery_events e
+  where e.delivery_id = v_delivery.id
+    and e.event_type in (
+      'delivery_requested', 'assigned', 'courier_assigned', 'en_route_to_pickup',
+      'picked_up', 'en_route_to_dropoff', 'delivered', 'exception_reported', 'cancelled'
+    );
+
+  perform log_customer_tracking_attempt(p_ip_fingerprint, v_token_hash, 'success', p_user_agent_fingerprint, round(extract(epoch from clock_timestamp() - v_start_time) * 1000)::integer);
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'retryAfterSeconds', null,
+    'tracking', jsonb_build_object(
+      'deliveryReference', v_reference,
+      'status', v_delivery.status,
+      'pickupSummary', v_delivery.pickup_city || ', ' || v_delivery.pickup_state,
+      'dropoffSummary', v_delivery.dropoff_city || ', ' || v_delivery.dropoff_state,
+      'scheduledAt', v_delivery.requested_pickup_at,
+      'estimatedArrivalAt', null,
+      'deliveredAt', v_delivery.delivered_at,
+      'courierDisplayName', v_courier_first_name,
+      'timeline', v_timeline,
+      'proofAvailable', v_proof_available,
+      'recipientConfirmationName', case when v_delivery.status = 'delivered' then v_delivery.recipient_name else null end
+    )
+  );
+end;
+$$;
+
+revoke execute on function customer_get_delivery_tracking_internal(text, text, text) from public;
+revoke execute on function customer_get_delivery_tracking_internal(text, text, text) from anon;
+revoke execute on function customer_get_delivery_tracking_internal(text, text, text) from authenticated;
+grant execute on function customer_get_delivery_tracking_internal(text, text, text) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- admin_get_tracking_abuse_summary — aggregate-only operational visibility
+-- ---------------------------------------------------------------------------
+--
+-- SECURITY DEFINER (required — customer_tracking_access_attempts has no RLS
+-- policies at all, so even admin needs a bypassing function to read it).
+-- Returns counts only, never raw rows, never IP fingerprints, never tokens.
+
+create or replace function admin_get_tracking_abuse_summary(p_since timestamptz default now() - interval '24 hours')
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_summary jsonb;
+begin
+  if auth_role() <> 'admin' then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'summary', null);
+  end if;
+
+  select jsonb_build_object(
+    'since', p_since,
+    'until', now(),
+    'totalRequests', count(*),
+    'success', count(*) filter (where outcome = 'success'),
+    'invalidToken', count(*) filter (where outcome = 'invalid_token'),
+    'revoked', count(*) filter (where outcome = 'revoked'),
+    'expired', count(*) filter (where outcome = 'expired'),
+    'rateLimited', count(*) filter (where outcome = 'rate_limited'),
+    'locked', count(*) filter (where outcome = 'locked'),
+    'uniqueIpFingerprints', count(distinct ip_fingerprint)
+  )
+  into v_summary
+  from customer_tracking_access_attempts
+  where requested_at >= p_since;
+
+  return jsonb_build_object('success', true, 'errorCode', null, 'summary', v_summary);
+end;
+$$;
+
+revoke execute on function admin_get_tracking_abuse_summary(timestamptz) from public;
+grant execute on function admin_get_tracking_abuse_summary(timestamptz) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Retention (Phase 7.1) — NOT scheduled by this migration
+-- ---------------------------------------------------------------------------
+--
+-- pg_cron availability cannot be assumed on every Supabase project/tier —
+-- see docs/ARCHITECTURE.md for how to schedule this if your project has it
+-- enabled, or run it manually/via an external scheduler otherwise.
+
+create or replace function cleanup_customer_tracking_access_attempts()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_deleted_success integer;
+  v_deleted_other integer;
+begin
+  delete from customer_tracking_access_attempts
+  where outcome = 'success' and requested_at < now() - interval '30 days';
+  get diagnostics v_deleted_success = row_count;
+
+  delete from customer_tracking_access_attempts
+  where outcome <> 'success' and requested_at < now() - interval '90 days';
+  get diagnostics v_deleted_other = row_count;
+
+  return jsonb_build_object('deletedSuccess', v_deleted_success, 'deletedOther', v_deleted_other, 'ranAt', now());
+end;
+$$;
+
+revoke execute on function cleanup_customer_tracking_access_attempts() from public;
+revoke execute on function cleanup_customer_tracking_access_attempts() from anon;
+revoke execute on function cleanup_customer_tracking_access_attempts() from authenticated;
+grant execute on function cleanup_customer_tracking_access_attempts() to service_role;
+
+-- Example (NOT executed by this migration) of scheduling the above if
+-- pg_cron is enabled on your project — run manually in the SQL Editor only
+-- after confirming `select * from pg_extension where extname = 'pg_cron';`
+-- returns a row:
+--
+-- select cron.schedule(
+--   'cleanup-customer-tracking-access-attempts',
+--   '0 3 * * *',
+--   $$select cleanup_customer_tracking_access_attempts();$$
+-- );
+
+-- ---------------------------------------------------------------------------
 -- Realtime publication
 -- ---------------------------------------------------------------------------
 --
@@ -1445,3 +2164,950 @@ begin
     alter publication supabase_realtime add table public.delivery_events;
   end if;
 end $$;
+
+-- =============================================================================
+-- Phase 8: Operations & Administration
+-- =============================================================================
+--
+-- Exceptions (structured type/photo/GPS placeholder), delivery cancellation,
+-- delivery reassignment, courier availability, a general-purpose admin audit
+-- log, SLA rules/monitoring, and a KPI reporting RPC. See
+-- supabase/migrations/0008_operations_administration.sql for the standalone,
+-- idempotent version of this section (identical content) — that file is
+-- what to run against an existing project; this section is what a fresh
+-- install picks up automatically. Does not modify any Phase 1-7.1 table,
+-- policy, or function except admin_assign_courier_to_delivery, which is
+-- extended (old 2-arg signature dropped, replaced by a 3-arg version with
+-- an optional reason) rather than redesigned.
+
+-- ---------------------------------------------------------------------------
+-- 1. Enums
+-- ---------------------------------------------------------------------------
+
+do $$
+begin
+  if not exists (select 1 from pg_type where typname = 'exception_type') then
+    create type exception_type as enum (
+      'recipient_unavailable', 'incorrect_address', 'facility_closed', 'access_denied',
+      'vehicle_issue', 'package_damaged', 'weather_delay', 'traffic_delay',
+      'customer_refusal', 'other'
+    );
+  end if;
+
+  if not exists (select 1 from pg_type where typname = 'courier_availability_status') then
+    create type courier_availability_status as enum ('available', 'busy', 'offline', 'break');
+  end if;
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 2. Table extensions
+-- ---------------------------------------------------------------------------
+
+alter table exceptions
+  add column if not exists exception_type exception_type not null default 'other',
+  add column if not exists photo_storage_path text,
+  add column if not exists delivery_status_at_time delivery_status,
+  add column if not exists latitude double precision,
+  add column if not exists longitude double precision;
+
+alter table deliveries
+  add column if not exists cancellation_reason text,
+  add column if not exists cancelled_by uuid references profiles (id) on delete set null,
+  add column if not exists cancelled_at timestamptz;
+
+alter table couriers
+  add column if not exists availability_status courier_availability_status not null default 'offline';
+
+create index if not exists couriers_availability_status_idx on couriers (availability_status);
+
+-- ---------------------------------------------------------------------------
+-- 3. audit_log
+-- ---------------------------------------------------------------------------
+--
+-- General-purpose administrative audit trail — distinct from
+-- delivery_events, which remains the delivery-specific chain-of-custody
+-- log every role can see for deliveries they're party to. audit_log is
+-- broader (logins, availability changes, cancellations, tracking-link
+-- management) and admin-only. Recording starts from Phase 8 onward — not
+-- retroactively populated for Phase 1-7.1 actions.
+
+create table if not exists audit_log (
+  id uuid primary key default gen_random_uuid(),
+  occurred_at timestamptz not null default now(),
+  actor_profile_id uuid references profiles (id) on delete set null,
+  actor_role profile_role,
+  action text not null,
+  entity_type text not null,
+  entity_id uuid,
+  old_value jsonb,
+  new_value jsonb
+);
+
+create index if not exists audit_log_occurred_at_idx on audit_log (occurred_at desc);
+create index if not exists audit_log_entity_idx on audit_log (entity_type, entity_id);
+create index if not exists audit_log_actor_idx on audit_log (actor_profile_id);
+
+alter table audit_log enable row level security;
+
+drop policy if exists "audit_log_select" on audit_log;
+create policy "audit_log_select" on audit_log
+  for select using (auth_role() = 'admin');
+
+-- No insert/update/delete policy — every write goes through
+-- write_audit_log() (SECURITY DEFINER, below). Read-only for admin.
+
+-- ---------------------------------------------------------------------------
+-- 4. sla_rules
+-- ---------------------------------------------------------------------------
+
+create table if not exists sla_rules (
+  id uuid primary key default gen_random_uuid(),
+  urgency delivery_urgency not null unique,
+  assignment_minutes integer not null,
+  pickup_minutes integer not null,
+  transit_minutes integer not null,
+  delivery_minutes integer not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create trigger sla_rules_set_updated_at
+  before update on sla_rules
+  for each row execute function set_updated_at();
+
+insert into sla_rules (urgency, assignment_minutes, pickup_minutes, transit_minutes, delivery_minutes)
+values
+  ('standard', 60, 120, 180, 360),
+  ('priority', 30, 60, 90, 180),
+  ('stat', 10, 20, 30, 60)
+on conflict (urgency) do nothing;
+
+alter table sla_rules enable row level security;
+
+drop policy if exists "sla_rules_select" on sla_rules;
+create policy "sla_rules_select" on sla_rules
+  for select using (auth_role() = 'admin');
+
+-- No insert/update/delete policy this phase — thresholds are seeded above
+-- and editable only via direct SQL Editor access for now.
+
+-- ---------------------------------------------------------------------------
+-- 5. Storage: delivery-exception-photos (private, separate from delivery-proofs)
+-- ---------------------------------------------------------------------------
+
+insert into storage.buckets (id, name, public)
+values ('delivery-exception-photos', 'delivery-exception-photos', false)
+on conflict (id) do nothing;
+
+drop policy if exists "delivery_exception_photos_courier_insert" on storage.objects;
+create policy "delivery_exception_photos_courier_insert" on storage.objects
+  for insert
+  with check (
+    bucket_id = 'delivery-exception-photos'
+    and exists (
+      select 1 from deliveries d
+      join couriers c on c.id = d.assigned_courier_id
+      where c.profile_id = auth.uid()
+        and d.id::text = (storage.foldername(name))[1]
+    )
+  );
+
+drop policy if exists "delivery_exception_photos_select" on storage.objects;
+create policy "delivery_exception_photos_select" on storage.objects
+  for select
+  using (
+    bucket_id = 'delivery-exception-photos'
+    and exists (
+      select 1 from deliveries d
+      where d.id::text = (storage.foldername(name))[1]
+        and (
+          auth_role() = 'admin'
+          or d.facility_id = auth_facility_id()
+          or d.assigned_courier_id = auth_courier_id()
+        )
+    )
+  );
+
+-- ---------------------------------------------------------------------------
+-- 6. write_audit_log — the only insert path into audit_log
+-- ---------------------------------------------------------------------------
+
+create or replace function write_audit_log(
+  p_action text,
+  p_entity_type text,
+  p_entity_id uuid,
+  p_old_value jsonb default null,
+  p_new_value jsonb default null
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_actor_role profile_role;
+begin
+  select role into v_actor_role from profiles where id = auth.uid();
+
+  insert into audit_log (actor_profile_id, actor_role, action, entity_type, entity_id, old_value, new_value)
+  values (auth.uid(), v_actor_role, p_action, p_entity_type, p_entity_id, p_old_value, p_new_value);
+end;
+$$;
+
+revoke execute on function write_audit_log(text, text, uuid, jsonb, jsonb) from public;
+revoke execute on function write_audit_log(text, text, uuid, jsonb, jsonb) from anon;
+revoke execute on function write_audit_log(text, text, uuid, jsonb, jsonb) from authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 7. recompute_courier_availability — internal helper
+-- ---------------------------------------------------------------------------
+--
+-- "Busy" is a computed consequence of having an active delivery, not a
+-- value a courier or admin sets directly. Never clobbers 'offline' — only
+-- toggles between 'busy' and 'available'.
+create or replace function recompute_courier_availability(p_courier_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_active_count integer;
+  v_current courier_availability_status;
+begin
+  if p_courier_id is null then
+    return;
+  end if;
+
+  select count(*) into v_active_count
+  from deliveries
+  where assigned_courier_id = p_courier_id
+    and status in ('assigned', 'en_route_to_pickup', 'picked_up', 'en_route_to_dropoff', 'exception');
+
+  select availability_status into v_current from couriers where id = p_courier_id;
+  if v_current is null then
+    return;
+  end if;
+
+  if v_active_count > 0 then
+    if v_current <> 'busy' and v_current <> 'offline' then
+      update couriers set availability_status = 'busy' where id = p_courier_id;
+    elsif v_current = 'offline' then
+      update couriers set availability_status = 'busy' where id = p_courier_id;
+    end if;
+  else
+    if v_current = 'busy' then
+      update couriers set availability_status = 'available' where id = p_courier_id;
+    end if;
+  end if;
+end;
+$$;
+
+revoke execute on function recompute_courier_availability(uuid) from public;
+revoke execute on function recompute_courier_availability(uuid) from anon;
+revoke execute on function recompute_courier_availability(uuid) from authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 8. courier_create_exception_photo_upload
+-- ---------------------------------------------------------------------------
+--
+-- Mirrors courier_create_proof_upload (Phase 6) but is valid at ANY active
+-- delivery stage, not only en_route_to_dropoff.
+create or replace function courier_create_exception_photo_upload(
+  p_delivery_id uuid,
+  p_mime_type text,
+  p_file_size_bytes bigint
+)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_current_status delivery_status;
+  v_extension text;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER', 'storagePath', null);
+  end if;
+
+  select status into v_current_status
+  from deliveries
+  where id = p_delivery_id and assigned_courier_id = v_courier_id;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'storagePath', null);
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED', 'storagePath', null);
+  end if;
+
+  if p_mime_type = 'image/jpeg' then
+    v_extension := 'jpg';
+  elsif p_mime_type = 'image/png' then
+    v_extension := 'png';
+  else
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_FILE_TYPE', 'storagePath', null);
+  end if;
+
+  if p_file_size_bytes is null or p_file_size_bytes <= 0 or p_file_size_bytes > 10485760 then
+    return jsonb_build_object('success', false, 'errorCode', 'FILE_TOO_LARGE', 'storagePath', null);
+  end if;
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'storagePath', p_delivery_id::text || '/' || gen_random_uuid()::text || '.' || v_extension
+  );
+end;
+$$;
+
+revoke execute on function courier_create_exception_photo_upload(uuid, text, bigint) from public;
+grant execute on function courier_create_exception_photo_upload(uuid, text, bigint) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 9. courier_report_exception
+-- ---------------------------------------------------------------------------
+create or replace function courier_report_exception(
+  p_delivery_id uuid,
+  p_exception_type exception_type,
+  p_notes text,
+  p_photo_storage_path text default null,
+  p_photo_mime_type text default null,
+  p_photo_file_size_bytes bigint default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_current_status delivery_status;
+  v_expected_prefix text;
+  v_object_exists boolean;
+  v_exception_id uuid;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER', 'exceptionId', null);
+  end if;
+
+  select status into v_current_status
+  from deliveries
+  where id = p_delivery_id and assigned_courier_id = v_courier_id
+  for update;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'exceptionId', null);
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED', 'exceptionId', null);
+  end if;
+
+  if v_current_status = 'exception' then
+    return jsonb_build_object('success', false, 'errorCode', 'ALREADY_EXCEPTION', 'exceptionId', null);
+  end if;
+
+  if p_notes is null or length(trim(p_notes)) = 0 then
+    return jsonb_build_object('success', false, 'errorCode', 'NOTES_REQUIRED', 'exceptionId', null);
+  end if;
+
+  if p_exception_type = 'other' and length(trim(p_notes)) < 10 then
+    return jsonb_build_object('success', false, 'errorCode', 'NOTES_TOO_SHORT', 'exceptionId', null);
+  end if;
+
+  if p_photo_storage_path is not null then
+    v_expected_prefix := p_delivery_id::text || '/';
+    if left(p_photo_storage_path, length(v_expected_prefix)) <> v_expected_prefix then
+      return jsonb_build_object('success', false, 'errorCode', 'PROOF_PATH_MISMATCH', 'exceptionId', null);
+    end if;
+
+    select exists (
+      select 1 from storage.objects
+      where bucket_id = 'delivery-exception-photos' and name = p_photo_storage_path
+    ) into v_object_exists;
+
+    if not v_object_exists then
+      return jsonb_build_object('success', false, 'errorCode', 'UPLOAD_NOT_FOUND', 'exceptionId', null);
+    end if;
+  end if;
+
+  insert into exceptions (
+    delivery_id, reported_by, type, description, exception_type, photo_storage_path, delivery_status_at_time
+  )
+  values (
+    p_delivery_id, auth.uid(), p_exception_type::text, p_notes, p_exception_type, p_photo_storage_path, v_current_status
+  )
+  returning id into v_exception_id;
+
+  update deliveries set status = 'exception' where id = p_delivery_id;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status, notes)
+  values (p_delivery_id, auth.uid(), 'exception_reported', 'exception', p_notes);
+
+  perform write_audit_log(
+    'exception_reported', 'delivery', p_delivery_id,
+    jsonb_build_object('status', v_current_status),
+    jsonb_build_object('status', 'exception', 'exceptionType', p_exception_type, 'exceptionId', v_exception_id)
+  );
+
+  perform recompute_courier_availability(v_courier_id);
+
+  return jsonb_build_object('success', true, 'errorCode', null, 'exceptionId', v_exception_id);
+end;
+$$;
+
+revoke execute on function courier_report_exception(uuid, exception_type, text, text, text, bigint) from public;
+grant execute on function courier_report_exception(uuid, exception_type, text, text, text, bigint) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 10. admin_resolve_exception
+-- ---------------------------------------------------------------------------
+create or replace function admin_resolve_exception(
+  p_exception_id uuid,
+  p_resume_status delivery_status
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_delivery_id uuid;
+  v_current_status delivery_status;
+begin
+  if auth_role() <> 'admin' then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED');
+  end if;
+
+  if p_resume_status not in ('assigned', 'en_route_to_pickup', 'picked_up', 'en_route_to_dropoff') then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_RESUME_STATUS');
+  end if;
+
+  select delivery_id into v_delivery_id from exceptions where id = p_exception_id;
+  if v_delivery_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'EXCEPTION_NOT_FOUND');
+  end if;
+
+  select status into v_current_status from deliveries where id = v_delivery_id for update;
+
+  if v_current_status <> 'exception' then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_IN_EXCEPTION');
+  end if;
+
+  update exceptions set resolved = true, resolved_at = now() where id = p_exception_id;
+  update deliveries set status = p_resume_status where id = v_delivery_id;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status, notes)
+  values (v_delivery_id, auth.uid(), 'exception_resolved', p_resume_status, 'Exception resolved by admin');
+
+  perform write_audit_log(
+    'exception_resolved', 'delivery', v_delivery_id,
+    jsonb_build_object('status', 'exception'),
+    jsonb_build_object('status', p_resume_status, 'exceptionId', p_exception_id)
+  );
+
+  perform recompute_courier_availability(
+    (select assigned_courier_id from deliveries where id = v_delivery_id)
+  );
+
+  return jsonb_build_object('success', true, 'errorCode', null);
+end;
+$$;
+
+revoke execute on function admin_resolve_exception(uuid, delivery_status) from public;
+grant execute on function admin_resolve_exception(uuid, delivery_status) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 11. admin_cancel_delivery
+-- ---------------------------------------------------------------------------
+
+create or replace function admin_cancel_delivery(
+  p_delivery_id uuid,
+  p_reason text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_current_status delivery_status;
+  v_courier_id uuid;
+begin
+  if auth_role() <> 'admin' then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'delivery', null);
+  end if;
+
+  if p_reason is null or length(trim(p_reason)) = 0 then
+    return jsonb_build_object('success', false, 'errorCode', 'REASON_REQUIRED', 'delivery', null);
+  end if;
+
+  select status, assigned_courier_id into v_current_status, v_courier_id
+  from deliveries where id = p_delivery_id for update;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'delivery', null);
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED', 'delivery', null);
+  end if;
+
+  update deliveries
+  set status = 'cancelled', cancellation_reason = p_reason, cancelled_by = auth.uid(), cancelled_at = now()
+  where id = p_delivery_id;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status, notes)
+  values (p_delivery_id, auth.uid(), 'cancelled', 'cancelled', p_reason);
+
+  perform write_audit_log(
+    'delivery_cancelled', 'delivery', p_delivery_id,
+    jsonb_build_object('status', v_current_status),
+    jsonb_build_object('status', 'cancelled', 'reason', p_reason)
+  );
+
+  perform recompute_courier_availability(v_courier_id);
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'delivery', (select to_jsonb(d) from deliveries d where d.id = p_delivery_id)
+  );
+end;
+$$;
+
+revoke execute on function admin_cancel_delivery(uuid, text) from public;
+grant execute on function admin_cancel_delivery(uuid, text) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 12. admin_assign_courier_to_delivery — extended with reason + availability
+-- ---------------------------------------------------------------------------
+--
+-- The Phase 5 (0003) 2-argument version is explicitly dropped before this
+-- 3-argument replacement is created — otherwise Postgres would keep both
+-- as separate overloads, leaving the old, un-audited, availability-blind
+-- version reachable.
+drop function if exists admin_assign_courier_to_delivery(uuid, uuid);
+
+create or replace function admin_assign_courier_to_delivery(
+  p_delivery_id uuid,
+  p_courier_id uuid,
+  p_reason text default null
+)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_current_status delivery_status;
+  v_previous_courier_id uuid;
+  v_courier_name text;
+  v_next_status delivery_status;
+  v_is_reassignment boolean;
+  v_notes text;
+begin
+  if auth_role() <> 'admin' then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'delivery', null);
+  end if;
+
+  select status, assigned_courier_id
+  into v_current_status, v_previous_courier_id
+  from deliveries
+  where id = p_delivery_id
+  for update;
+
+  if not found then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_NOT_FOUND', 'delivery', null);
+  end if;
+
+  if v_current_status in ('delivered', 'cancelled') then
+    return jsonb_build_object('success', false, 'errorCode', 'DELIVERY_LOCKED', 'delivery', null);
+  end if;
+
+  select p.full_name
+  into v_courier_name
+  from couriers c
+  join profiles p on p.id = c.profile_id
+  where c.id = p_courier_id;
+
+  if v_courier_name is null then
+    return jsonb_build_object('success', false, 'errorCode', 'COURIER_NOT_FOUND', 'delivery', null);
+  end if;
+
+  v_is_reassignment := v_previous_courier_id is not null and v_previous_courier_id <> p_courier_id;
+
+  v_next_status := case
+    when v_current_status = 'requested' then 'assigned'::delivery_status
+    else v_current_status
+  end;
+
+  update deliveries
+  set assigned_courier_id = p_courier_id, status = v_next_status
+  where id = p_delivery_id;
+
+  v_notes := case when v_is_reassignment then 'Reassigned to ' || v_courier_name else 'Assigned to ' || v_courier_name end;
+  if p_reason is not null and length(trim(p_reason)) > 0 then
+    v_notes := v_notes || ' — ' || trim(p_reason);
+  end if;
+
+  insert into delivery_events (delivery_id, actor_profile_id, event_type, status, notes)
+  values (
+    p_delivery_id,
+    auth.uid(),
+    case when v_is_reassignment then 'courier_reassigned' else 'courier_assigned' end,
+    v_next_status,
+    v_notes
+  );
+
+  perform write_audit_log(
+    case when v_is_reassignment then 'delivery_reassigned' else 'delivery_assigned' end,
+    'delivery', p_delivery_id,
+    jsonb_build_object('courierId', v_previous_courier_id),
+    jsonb_build_object('courierId', p_courier_id, 'reason', p_reason)
+  );
+
+  perform recompute_courier_availability(v_previous_courier_id);
+  perform recompute_courier_availability(p_courier_id);
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'delivery', (select to_jsonb(d) from deliveries d where d.id = p_delivery_id)
+  );
+end;
+$$;
+
+revoke execute on function admin_assign_courier_to_delivery(uuid, uuid, text) from public;
+grant execute on function admin_assign_courier_to_delivery(uuid, uuid, text) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 13. Courier availability RPCs
+-- ---------------------------------------------------------------------------
+create or replace function courier_set_availability(p_status courier_availability_status)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_courier_id uuid;
+  v_active_count integer;
+begin
+  select id into v_courier_id from couriers where profile_id = auth.uid();
+  if v_courier_id is null then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER');
+  end if;
+
+  if p_status not in ('available', 'break') then
+    return jsonb_build_object('success', false, 'errorCode', 'INVALID_STATUS');
+  end if;
+
+  if p_status = 'available' then
+    select count(*) into v_active_count
+    from deliveries
+    where assigned_courier_id = v_courier_id
+      and status in ('assigned', 'en_route_to_pickup', 'picked_up', 'en_route_to_dropoff', 'exception');
+
+    if v_active_count > 0 then
+      return jsonb_build_object('success', false, 'errorCode', 'ALREADY_BUSY');
+    end if;
+  end if;
+
+  update couriers set availability_status = p_status where id = v_courier_id;
+
+  perform write_audit_log(
+    'courier_availability_changed', 'courier', v_courier_id,
+    null, jsonb_build_object('status', p_status)
+  );
+
+  return jsonb_build_object('success', true, 'errorCode', null, 'status', p_status);
+end;
+$$;
+
+revoke execute on function courier_set_availability(courier_availability_status) from public;
+grant execute on function courier_set_availability(courier_availability_status) to authenticated;
+
+create or replace function admin_set_courier_availability(p_courier_id uuid, p_status courier_availability_status)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_old_status courier_availability_status;
+begin
+  if auth_role() <> 'admin' then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED');
+  end if;
+
+  select availability_status into v_old_status from couriers where id = p_courier_id;
+  if v_old_status is null then
+    return jsonb_build_object('success', false, 'errorCode', 'COURIER_NOT_FOUND');
+  end if;
+
+  update couriers set availability_status = p_status where id = p_courier_id;
+
+  perform write_audit_log(
+    'courier_availability_changed', 'courier', p_courier_id,
+    jsonb_build_object('status', v_old_status), jsonb_build_object('status', p_status)
+  );
+
+  return jsonb_build_object('success', true, 'errorCode', null, 'status', p_status);
+end;
+$$;
+
+revoke execute on function admin_set_courier_availability(uuid, courier_availability_status) from public;
+grant execute on function admin_set_courier_availability(uuid, courier_availability_status) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 14. log_user_login
+-- ---------------------------------------------------------------------------
+create or replace function log_user_login()
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform write_audit_log('user_login', 'profile', auth.uid(), null, null);
+end;
+$$;
+
+revoke execute on function log_user_login() from public;
+grant execute on function log_user_login() to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 15. admin_get_operations_kpis — reusable reporting service
+-- ---------------------------------------------------------------------------
+create or replace function admin_get_operations_kpis(
+  p_since timestamptz default now() - interval '30 days',
+  p_until timestamptz default now()
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_total integer;
+  v_completed integer;
+  v_cancelled integer;
+  v_exceptions integer;
+  v_avg_delivery_minutes numeric;
+  v_avg_pickup_delay_minutes numeric;
+  v_on_time integer;
+  v_late integer;
+  v_courier_count integer;
+  v_courier_available integer;
+  v_courier_busy integer;
+  v_courier_offline integer;
+  v_courier_break integer;
+  v_facility_volume jsonb;
+  v_courier_volume jsonb;
+  v_exceptions_by_type jsonb;
+  v_deliveries_by_hour jsonb;
+  v_completion_trend jsonb;
+begin
+  if auth_role() <> 'admin' then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'kpis', null);
+  end if;
+
+  select count(*) into v_total from deliveries where created_at between p_since and p_until;
+
+  select count(*) into v_completed
+  from deliveries where status = 'delivered' and delivered_at between p_since and p_until;
+
+  select count(*) into v_cancelled
+  from deliveries where status = 'cancelled' and cancelled_at between p_since and p_until;
+
+  select count(*) into v_exceptions
+  from exceptions where created_at between p_since and p_until;
+
+  select avg(extract(epoch from (delivered_at - created_at)) / 60.0) into v_avg_delivery_minutes
+  from deliveries
+  where status = 'delivered' and delivered_at between p_since and p_until;
+
+  select avg(extract(epoch from (picked_up_at - created_at)) / 60.0) into v_avg_pickup_delay_minutes
+  from deliveries
+  where picked_up_at is not null and delivered_at between p_since and p_until;
+
+  select
+    count(*) filter (
+      where d.delivered_at <= d.created_at + make_interval(mins => r.delivery_minutes)
+    ),
+    count(*) filter (
+      where d.delivered_at > d.created_at + make_interval(mins => r.delivery_minutes)
+    )
+  into v_on_time, v_late
+  from deliveries d
+  join sla_rules r on r.urgency = d.urgency
+  where d.status = 'delivered' and d.delivered_at between p_since and p_until;
+
+  select count(*) into v_courier_count from couriers where active;
+
+  -- Snapshot counts (current state, not date-ranged) — Courier Utilization
+  -- and the Available/Busy/Offline/Break dashboard breakdown are inherently
+  -- point-in-time metrics, unlike the rest of this RPC's since/until window.
+  select
+    count(*) filter (where availability_status = 'available'),
+    count(*) filter (where availability_status = 'busy'),
+    count(*) filter (where availability_status = 'offline'),
+    count(*) filter (where availability_status = 'break')
+  into v_courier_available, v_courier_busy, v_courier_offline, v_courier_break
+  from couriers
+  where active;
+
+  select coalesce(jsonb_agg(row), '[]'::jsonb) into v_facility_volume
+  from (
+    select f.name as facility, count(*) as count
+    from deliveries d
+    join facilities f on f.id = d.facility_id
+    where d.created_at between p_since and p_until
+    group by f.name
+    order by count desc
+    limit 10
+  ) row;
+
+  select coalesce(jsonb_agg(row), '[]'::jsonb) into v_courier_volume
+  from (
+    select p.full_name as courier, count(*) as count
+    from deliveries d
+    join couriers c on c.id = d.assigned_courier_id
+    join profiles p on p.id = c.profile_id
+    where d.created_at between p_since and p_until
+    group by p.full_name
+    order by count desc
+    limit 10
+  ) row;
+
+  select coalesce(jsonb_agg(row), '[]'::jsonb) into v_exceptions_by_type
+  from (
+    select exception_type::text as type, count(*) as count
+    from exceptions
+    where created_at between p_since and p_until
+    group by exception_type
+    order by count desc
+  ) row;
+
+  select coalesce(jsonb_agg(row order by row.hour), '[]'::jsonb) into v_deliveries_by_hour
+  from (
+    select extract(hour from created_at)::int as hour, count(*) as count
+    from deliveries
+    where created_at between p_since and p_until
+    group by extract(hour from created_at)
+  ) row;
+
+  -- Daily completed-vs-cancelled trend across the requested window. Bounded
+  -- by the caller's own since/until — a deliberately wide custom range (the
+  -- brief's "Custom Range" filter) will generate a proportionally larger
+  -- series, same as any other date-ranged report.
+  select coalesce(jsonb_agg(row order by row.date), '[]'::jsonb) into v_completion_trend
+  from (
+    select
+      to_char(day, 'YYYY-MM-DD') as date,
+      coalesce(comp.count, 0) as completed,
+      coalesce(canc.count, 0) as cancelled
+    from generate_series(date_trunc('day', p_since), date_trunc('day', p_until), interval '1 day') as days(day)
+    left join (
+      select date_trunc('day', delivered_at) as day, count(*) as count
+      from deliveries
+      where status = 'delivered' and delivered_at between p_since and p_until
+      group by date_trunc('day', delivered_at)
+    ) comp on comp.day = days.day
+    left join (
+      select date_trunc('day', cancelled_at) as day, count(*) as count
+      from deliveries
+      where status = 'cancelled' and cancelled_at between p_since and p_until
+      group by date_trunc('day', cancelled_at)
+    ) canc on canc.day = days.day
+  ) row;
+
+  return jsonb_build_object(
+    'success', true,
+    'errorCode', null,
+    'kpis', jsonb_build_object(
+      'since', p_since,
+      'until', p_until,
+      'totalDeliveries', v_total,
+      'completed', v_completed,
+      'cancelled', v_cancelled,
+      'exceptions', v_exceptions,
+      'completedPercent', case when v_total > 0 then round(v_completed::numeric / v_total * 100, 1) else 0 end,
+      'cancelledPercent', case when v_total > 0 then round(v_cancelled::numeric / v_total * 100, 1) else 0 end,
+      'exceptionPercent', case when v_total > 0 then round(v_exceptions::numeric / v_total * 100, 1) else 0 end,
+      'avgDeliveryMinutes', round(coalesce(v_avg_delivery_minutes, 0), 1),
+      'avgPickupDelayMinutes', round(coalesce(v_avg_pickup_delay_minutes, 0), 1),
+      'onTimeCount', coalesce(v_on_time, 0),
+      'lateCount', coalesce(v_late, 0),
+      'onTimePercent', case
+        when coalesce(v_on_time, 0) + coalesce(v_late, 0) > 0
+        then round(v_on_time::numeric / (v_on_time + v_late) * 100, 1)
+        else 0
+      end,
+      'activeCourierCount', v_courier_count,
+      'availableCourierCount', coalesce(v_courier_available, 0),
+      'busyCourierCount', coalesce(v_courier_busy, 0),
+      'offlineCourierCount', coalesce(v_courier_offline, 0),
+      'breakCourierCount', coalesce(v_courier_break, 0),
+      'courierUtilizationPercent', case
+        when v_courier_count > 0 then round(coalesce(v_courier_busy, 0)::numeric / v_courier_count * 100, 1)
+        else 0
+      end,
+      'topFacilities', v_facility_volume,
+      'deliveriesPerCourier', v_courier_volume,
+      'exceptionsByType', v_exceptions_by_type,
+      'deliveriesByHour', v_deliveries_by_hour,
+      'completionTrend', v_completion_trend
+    )
+  );
+end;
+$$;
+
+revoke execute on function admin_get_operations_kpis(timestamptz, timestamptz) from public;
+grant execute on function admin_get_operations_kpis(timestamptz, timestamptz) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 16. admin_get_sla_overview
+-- ---------------------------------------------------------------------------
+create or replace function admin_get_sla_overview()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_result jsonb;
+begin
+  if auth_role() <> 'admin' then
+    return jsonb_build_object('success', false, 'errorCode', 'NOT_AUTHORIZED', 'deliveries', null);
+  end if;
+
+  select coalesce(jsonb_agg(row), '[]'::jsonb) into v_result
+  from (
+    select
+      d.id as "deliveryId",
+      d.status,
+      d.urgency,
+      extract(epoch from (now() - d.created_at)) / 60.0 as "elapsedMinutes",
+      r.delivery_minutes as "thresholdMinutes",
+      case
+        when extract(epoch from (now() - d.created_at)) / 60.0 > r.delivery_minutes then 'red'
+        when extract(epoch from (now() - d.created_at)) / 60.0 > r.delivery_minutes * 0.8 then 'yellow'
+        else 'green'
+      end as "slaStatus"
+    from deliveries d
+    join sla_rules r on r.urgency = d.urgency
+    where d.status in ('requested', 'assigned', 'en_route_to_pickup', 'picked_up', 'en_route_to_dropoff', 'exception')
+    order by "elapsedMinutes" desc
+  ) row;
+
+  return jsonb_build_object('success', true, 'errorCode', null, 'deliveries', v_result);
+end;
+$$;
+
+revoke execute on function admin_get_sla_overview() from public;
+grant execute on function admin_get_sla_overview() to authenticated;

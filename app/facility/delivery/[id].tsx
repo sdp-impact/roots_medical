@@ -2,7 +2,16 @@ import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 
-import { AppCard, AppScreen, AppText, EventTimeline, Pill, ProofReviewSection, ScreenHeader } from '@/components';
+import {
+  AppCard,
+  AppScreen,
+  AppText,
+  EventTimeline,
+  Pill,
+  ProofReviewSection,
+  ScreenHeader,
+  TrackingLinkManager,
+} from '@/components';
 import { supabase } from '@/lib/supabase';
 import {
   deliveryItemTypeLabel,
@@ -127,6 +136,13 @@ export default function FacilityDeliveryDetailScreen() {
         </AppCard>
       ) : null}
 
+      {delivery.status === 'cancelled' && delivery.cancellation_reason ? (
+        <AppCard variant="outline" style={styles.section}>
+          <AppText variant="label">CANCELLATION REASON</AppText>
+          <AppText variant="body">{delivery.cancellation_reason}</AppText>
+        </AppCard>
+      ) : null}
+
       <ProofReviewSection
         deliveryId={delivery.id}
         courierConfirmed={delivery.courier_confirmed}
@@ -134,6 +150,8 @@ export default function FacilityDeliveryDetailScreen() {
         deliveryNotes={delivery.delivery_notes}
         proofVerifiedAt={delivery.proof_verified_at}
       />
+
+      <TrackingLinkManager deliveryId={delivery.id} />
 
       <View style={styles.section}>
         <AppText variant="title" style={styles.sectionTitle}>

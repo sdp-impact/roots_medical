@@ -1,5 +1,12 @@
 import { PillTone } from '@/components';
-import { DeliveryItemType, DeliveryStatus, DeliveryUrgency } from '@/types/db';
+import {
+  CourierAvailabilityStatus,
+  DeliveryItemType,
+  DeliveryStatus,
+  DeliveryUrgency,
+  ExceptionType,
+  SlaStatus,
+} from '@/types/db';
 
 export const deliveryStatusLabel: Record<DeliveryStatus, string> = {
   requested: 'Requested',
@@ -58,7 +65,52 @@ export const deliveryEventLabel: Record<string, string> = {
   proof_of_delivery_verified: 'Proof of delivery verified',
   delivered: 'Delivered',
   exception_reported: 'Exception reported',
+  exception_resolved: 'Exception resolved',
   cancelled: 'Delivery cancelled',
+};
+
+// Phase 8.
+export const exceptionTypeLabel: Record<ExceptionType, string> = {
+  recipient_unavailable: 'Recipient Unavailable',
+  incorrect_address: 'Incorrect Address',
+  facility_closed: 'Facility Closed',
+  access_denied: 'Access Denied',
+  vehicle_issue: 'Vehicle Issue',
+  package_damaged: 'Package Damaged',
+  weather_delay: 'Weather Delay',
+  traffic_delay: 'Traffic Delay',
+  customer_refusal: 'Customer Refusal',
+  other: 'Other',
+};
+
+// Phase 8. Dispatch-facing courier status — distinct from Courier.active
+// (account-enabled). 'busy' is computed server-side, never set by a user
+// directly.
+export const courierAvailabilityLabel: Record<CourierAvailabilityStatus, string> = {
+  available: 'Available',
+  busy: 'Busy',
+  offline: 'Offline',
+  break: 'On Break',
+};
+
+export const courierAvailabilityTone: Record<CourierAvailabilityStatus, PillTone> = {
+  available: 'success',
+  busy: 'warning',
+  offline: 'muted',
+  break: 'info',
+};
+
+// Phase 8. Green/yellow/red SLA status, as computed by admin_get_sla_overview().
+export const slaStatusLabel: Record<SlaStatus, string> = {
+  green: 'On Track',
+  yellow: 'Approaching SLA',
+  red: 'SLA Exceeded',
+};
+
+export const slaStatusTone: Record<SlaStatus, PillTone> = {
+  green: 'success',
+  yellow: 'warning',
+  red: 'danger',
 };
 
 // Statuses that represent a delivery still "in flight" (not delivered/cancelled).

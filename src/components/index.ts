@@ -15,3 +15,7 @@ export { PhotoCaptureCard } from './PhotoCaptureCard';
 export { SignatureCaptureModal } from './SignatureCaptureModal';
 export { ProofChecklist } from './ProofChecklist';
 export { ProofReviewSection } from './ProofReviewSection';
+export { TrackingLinkManager } from './TrackingLinkManager';
+export { ExceptionReportModal } from './ExceptionReportModal';
+export { SimpleBarChart, SimpleDualBarChart } from './SimpleBarChart';
+export type { BarChartSeries, BarChartDualSeries } from './SimpleBarChart';

@@ -84,6 +84,13 @@ export function AuthProvider({ children }: PropsWithChildren) {
       const profileRow = await fetchProfile(data.session.user.id);
       setLoading(false);
 
+      // Best-effort audit entry (Phase 8) — never blocks or fails sign-in on
+      // its own account. See log_user_login() / write_audit_log() in
+      // supabase/schema.sql.
+      supabase.rpc('log_user_login').then(({ error: auditError }) => {
+        if (auditError) console.warn('Failed to record login audit entry:', auditError.message);
+      });
+
       return { error: null, role: profileRow?.role ?? null };
     },
     [fetchProfile]

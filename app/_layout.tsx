@@ -52,6 +52,15 @@ function RootNavigator() {
 
   return (
     <Stack
+      // No initialRouteName here, deliberately: Stack.Protected conditionally
+      // includes/excludes its children from the registered screen set based
+      // on its guard (e.g. `index` isn't registered at all once a session
+      // exists), so a hardcoded initialRouteName can point at a screen that
+      // isn't currently present and crash ("Couldn't find a screen named
+      // ... to use as initialRouteName"). Expo Router resolves the actual
+      // initial screen from the current URL (web) / deep link (native) on
+      // its own — this prop isn't needed for that and actively conflicts
+      // with the Protected pattern.
       screenOptions={{
         headerShown: false,
         contentStyle: { backgroundColor: colors.background },
@@ -74,6 +83,14 @@ function RootNavigator() {
       <Stack.Protected guard={!!session && role === 'admin'}>
         <Stack.Screen name="admin" />
       </Stack.Protected>
+
+      {/* Public customer tracking route (Phase 7) — deliberately outside every
+          Stack.Protected guard above, since it must be reachable by an
+          anonymous recipient with no session at all. Authorization is
+          entirely server-side, via the opaque token in the URL itself (see
+          customer_get_delivery_tracking_internal() in supabase/schema.sql)
+          — this route never checks `session`/`role`. */}
+      <Stack.Screen name="track/[token]" />
     </Stack>
   );
 }
