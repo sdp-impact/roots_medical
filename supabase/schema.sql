@@ -2857,6 +2857,11 @@ grant execute on function admin_assign_courier_to_delivery(uuid, uuid, text) to 
 -- `couriers.profile_id = auth.uid()`, with no courier-id parameter a caller
 -- could substitute another courier's id into, so this function could only
 -- ever act on the caller's own row, with or without RLS in the path.
+-- Inactive-courier availability gate (0011): a courier whose account is not
+-- administratively active (couriers.active = false) cannot self-select
+-- 'available' — only administratively active couriers may. 'break' remains
+-- unrestricted since it doesn't make a courier dispatchable. See
+-- docs/BUSINESS_RULES.md and docs/PHASE_8_REGRESSION_REPORT.md.
 create or replace function courier_set_availability(p_status courier_availability_status)
 returns jsonb
 language plpgsql
@@ -2865,9 +2870,10 @@ set search_path = public
 as $$
 declare
   v_courier_id uuid;
+  v_active boolean;
   v_active_count integer;
 begin
-  select id into v_courier_id from couriers where profile_id = auth.uid();
+  select id, active into v_courier_id, v_active from couriers where profile_id = auth.uid();
   if v_courier_id is null then
     return jsonb_build_object('success', false, 'errorCode', 'NOT_A_COURIER');
   end if;
@@ -2877,6 +2883,12 @@ begin
   end if;
 
   if p_status = 'available' then
+    -- NULL-safe: catches both `false` and an unexpected NULL, without
+    -- relying on couriers.active's `not null` constraint holding.
+    if v_active is not true then
+      return jsonb_build_object('success', false, 'errorCode', 'ACCOUNT_INACTIVE');
+    end if;
+
     select count(*) into v_active_count
     from deliveries
     where assigned_courier_id = v_courier_id

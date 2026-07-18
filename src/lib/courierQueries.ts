@@ -1018,12 +1018,13 @@ export async function reportException(
 // Phase 8: Courier availability
 // ---------------------------------------------------------------------------
 
-export type SetAvailabilityErrorCode = 'NOT_A_COURIER' | 'INVALID_STATUS' | 'ALREADY_BUSY';
+export type SetAvailabilityErrorCode = 'NOT_A_COURIER' | 'INVALID_STATUS' | 'ALREADY_BUSY' | 'ACCOUNT_INACTIVE';
 
 const KNOWN_SET_AVAILABILITY_ERROR_CODES: SetAvailabilityErrorCode[] = [
   'NOT_A_COURIER',
   'INVALID_STATUS',
   'ALREADY_BUSY',
+  'ACCOUNT_INACTIVE',
 ];
 
 function isKnownSetAvailabilityErrorCode(value: unknown): value is SetAvailabilityErrorCode {
@@ -1068,23 +1069,35 @@ export async function courierSetAvailability(status: 'available' | 'break'): Pro
 
 // Direct PostgREST read — "couriers_select" RLS already permits a courier
 // to read their own row. Used to seed the availability toggle's initial
-// state on the Profile screen.
-export async function fetchOwnAvailability(): Promise<{ status: CourierAvailabilityStatus | null; error: string | null }> {
+// state on the Profile screen. Also reads `active` (administratively
+// active, Phase 4 — distinct from `availability_status`) so the UI can
+// disable "Set Available" and explain why for an account that hasn't been
+// activated by an admin yet — see courier_set_availability's ACCOUNT_INACTIVE
+// rejection, which is the server-authoritative version of this same rule.
+export async function fetchOwnAvailability(): Promise<{
+  status: CourierAvailabilityStatus | null;
+  active: boolean | null;
+  error: string | null;
+}> {
   const { data: userData } = await supabase.auth.getUser();
   const userId = userData.user?.id;
   if (!userId) {
-    return { status: null, error: 'Not signed in.' };
+    return { status: null, active: null, error: 'Not signed in.' };
   }
 
   const { data, error } = await supabase
     .from('couriers')
-    .select('availability_status')
+    .select('availability_status, active')
     .eq('profile_id', userId)
     .single();
 
   if (error) {
-    return { status: null, error: error.message };
+    return { status: null, active: null, error: error.message };
   }
 
-  return { status: (data?.availability_status as CourierAvailabilityStatus | undefined) ?? null, error: null };
+  return {
+    status: (data?.availability_status as CourierAvailabilityStatus | undefined) ?? null,
+    active: typeof data?.active === 'boolean' ? data.active : null,
+    error: null,
+  };
 }

@@ -21,12 +21,16 @@ const GENERIC_STATUS_ERROR = "We couldn't verify your delivery status. Please tr
 const GENERIC_SIGN_OUT_ERROR = "We couldn't sign you out. Please try again.";
 const GENERIC_AVAILABILITY_ERROR = "We couldn't update your availability. Please try again.";
 
+const ACCOUNT_INACTIVE_MESSAGE = 'Your account is inactive. Contact an administrator to activate it before going Available.';
+
 function availabilityErrorMessage(code: SetAvailabilityErrorCode): string {
   switch (code) {
     case 'NOT_A_COURIER':
       return 'This account is not set up as a courier.';
     case 'ALREADY_BUSY':
       return "You can't switch to Available while you have an active delivery.";
+    case 'ACCOUNT_INACTIVE':
+      return ACCOUNT_INACTIVE_MESSAGE;
     default:
       return GENERIC_AVAILABILITY_ERROR;
   }
@@ -47,6 +51,7 @@ export default function CourierProfileScreen() {
   const [signOutError, setSignOutError] = useState<string | null>(null);
 
   const [availability, setAvailability] = useState<CourierAvailabilityStatus | null>(null);
+  const [courierActive, setCourierActive] = useState<boolean | null>(null);
   const [availabilityLoading, setAvailabilityLoading] = useState(false);
   const [availabilityUpdating, setAvailabilityUpdating] = useState(false);
   const [availabilityError, setAvailabilityError] = useState<string | null>(null);
@@ -90,6 +95,7 @@ export default function CourierProfileScreen() {
     if (!isMountedRef.current) return;
     setAvailabilityLoading(false);
     setAvailability(result.status);
+    setCourierActive(result.active);
   }, []);
 
   // Refresh whenever Profile regains focus (e.g. returning from Jobs), and
@@ -179,7 +185,14 @@ export default function CourierProfileScreen() {
           `status.accountActive` below, which reflects whether the
           courier's account is enabled, not live availability. 'Busy'
           applies automatically while an active delivery is assigned and
-          isn't settable here; 'Offline' is admin-only this phase. */}
+          isn't settable here; 'Offline' is admin-only this phase.
+          `courierActive === false` (0011) means the account hasn't been
+          administratively activated yet — "Set Available" is disabled
+          below, server-enforced by courier_set_availability's
+          ACCOUNT_INACTIVE rejection regardless of what the UI allows.
+          "Go on Break" stays enabled; it doesn't make a courier
+          dispatchable. Activation is a Supabase/manual admin action, not
+          something this screen can do. */}
       <View style={styles.statusHeaderRow}>
         <AppText variant="title">Availability</AppText>
         {availabilityLoading && availability ? <ActivityIndicator size="small" color={colors.maroon} /> : null}
@@ -194,12 +207,15 @@ export default function CourierProfileScreen() {
               <AppText variant="label">CURRENT STATUS</AppText>
               <Pill label={courierAvailabilityLabel[availability]} tone={courierAvailabilityTone[availability]} />
             </View>
+            {courierActive === false ? (
+              <AppText style={styles.errorText}>Account inactive — {ACCOUNT_INACTIVE_MESSAGE}</AppText>
+            ) : null}
             {availabilityError ? <AppText style={styles.errorText}>{availabilityError}</AppText> : null}
             {availability === 'busy' ? (
               <AppText variant="bodyMuted">
                 Busy applies automatically while you have an active delivery.
               </AppText>
-            ) : availability === 'offline' ? (
+            ) : availability === 'offline' && courierActive !== false ? (
               <AppText variant="bodyMuted">
                 You're offline. Contact dispatch, or set yourself Available below to start receiving jobs.
               </AppText>
@@ -209,7 +225,7 @@ export default function CourierProfileScreen() {
                 <AppButton
                   label="Set Available"
                   variant={availability === 'available' ? 'secondary' : 'outline'}
-                  disabled={availability === 'available'}
+                  disabled={availability === 'available' || courierActive === false}
                   loading={availabilityUpdating}
                   onPress={() => handleSetAvailability('available')}
                 />
