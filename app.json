@@ -9,9 +9,14 @@
     "userInterfaceStyle": "dark",
     "backgroundColor": "#0B151C",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.rootsmedicalcourier.app",
+      "config": {
+        "usesNonExemptEncryption": false
+      }
     },
     "android": {
+      "package": "com.rootsmedicalcourier.app",
       "adaptiveIcon": {
         "backgroundColor": "#0B151C",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -32,6 +37,14 @@
         {
           "cameraPermission": "Roots Medical Courier uses the camera to capture delivery photos as proof of delivery.",
           "photosPermission": "Roots Medical Courier uses your photo library to attach a delivery photo as proof of delivery."
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "backgroundColor": "#0B151C",
+          "resizeMode": "contain"
         }
       ]
     ]
