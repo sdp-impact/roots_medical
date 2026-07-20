@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, phase-8-debug]
+  push:
+    branches: [main, phase-8-debug]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # No .nvmrc/.node-version/package.json "engines" field exists in this
+      # repository at time of writing — Node 20 (active LTS) is used as the
+      # closest verified-compatible version for Expo SDK 54 / React Native
+      # 0.81. Update this alongside adding an explicit engines field if the
+      # project ever pins one.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Test
+        run: npm test -- --ci
+
+      - name: Expo Doctor
+        run: npx expo-doctor
+
+      - name: Export (web) — build validation
+        run: npx expo export --platform web
